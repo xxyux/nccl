@@ -74,6 +74,7 @@ struct ncclConnFifo {
   ssize_t offset;
   ssize_t size;
   void* ptr;
+  ssize_t zcSize; // zc: bytes actually received for this step (written by the recv proxy)
 };
 
 #include <stdio.h>

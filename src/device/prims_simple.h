@@ -7,6 +7,7 @@
 
 #include "network/unpack/unpack.h"
 #include <cassert>
+#include <type_traits>
 
 enum primsMode {
   primsModeDefault = 0,
@@ -15,16 +16,16 @@ enum primsMode {
 };
 
 template <typename T, typename RedOp, typename Fan, int Direct, int SlicePerChunk, int StepPerSlice, int Unroll,
-          int P2p, int MultimemSrcs, int MultimemDsts, bool isNetOffload>
-class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice, Unroll, MultimemSrcs, MultimemDsts>,
-                 P2p, isNetOffload> {
+          int P2p, int MultimemSrcs, int MultimemDsts, bool isNetOffload, int ZcB>
+class Primitives<T, RedOp, Fan, Direct,
+                 ProtoSimple<SlicePerChunk, StepPerSlice, Unroll, MultimemSrcs, MultimemDsts, ZcB>, P2p, isNetOffload> {
   static constexpr int MaxRecv = Fan::MaxRecv, MaxSend = Fan::MaxSend;
   static constexpr int Input = 0, Output = 1;
   static constexpr int RoleInput = 0x01, RoleOutput = 0x02, RoleWaitRecv = 0x04, RoleWaitSend = 0x08,
                        RolePostSend = 0x10, RolePostRecv = 0x20, Aborted = 0x40, NetRegMode = 0x80,
                        ConnFifoEnabled = 0x100, DirectWrite = 0x200, DirectRead = 0x400, PatMode = 0x800,
                        NvlsMinPolling = 0x1000, NetDeviceUnpack = 0x2000, AnyNetDeviceUnpack = 0x4000,
-                       RoleWaitPatNvls = 0x8000, RolePostPatNvls = 0x10000;
+                       RoleWaitPatNvls = 0x8000, RolePostPatNvls = 0x10000, ZcNet = 0x20000;
   const int tid, tidInBlock;
   const int nthreads;
   int nworkers;
@@ -44,6 +45,18 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   int connStepSize; // Connection step size
   void* netDeviceHandle;
   uint64_t accSize;
+#if ZC_EXP
+  int zcMode, zcFake, zcBurn, zcSkip; // zc knobs, copied from ncclShmem.comm
+#else
+  // Production build (ZC_EXP=0, the default): the experiment knobs (ZC_PROF / ZC_FAKE / ZC_BURN / ZC_SKIP and the
+  // net-hop packer) are compile-time zero, so everything except the brz broadcast compiles to the original code.
+  // With the knobs as members the plain reduce / broadcast were 4-10% slower than the stock library at 16 channels
+  // (runs/redprof_libh1, runs/redprof_lib4n): the kernels are built with -maxrregcount=96.
+  static constexpr int zcMode = 0, zcFake = 0, zcBurn = 0, zcSkip = 0;
+#endif
+  uint64_t zcWait;             // zc: ns spent spinning in waitPeer since the last flush
+  static constexpr int zcBrz = ZcB; // zc: 1 = the primitives of the packed broadcast, 2 / 3 = of the packed reduce
+  int zcBrzSkip = 0, zcBrzPen = 0; // zc brz: raw slices left before the packer is tried again, last penalty
 
   // Don't use barrier 0 as it's used by the final sync
   __device__ void barrier() {
@@ -106,19 +119,24 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
     // coverity[dead_error_line]
     if ((flags & (Recv * RoleWaitRecv)) || (flags & (Send * RoleWaitSend))) {
       int spins = 0;
+      uint64_t zw0 = (zcMode & 1) ? globaltimer() : 0;
       while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
         connStepCache = loadStepValue(connStepPtr);
         if (checkAbort(flags, Aborted, spins)) break;
-        // if (spins == 0) {
-        //   printf("r=%d b=%d t=%d SPUN OUT got=%d want=%d\n", ncclShmem.comm.rank, blockIdx.x, threadIdx.x,
-        //          int(connStepCache + (isSendNotRecv ? NCCL_STEPS : 0)), int(step+StepPerSlice));
-        // }
       }
+      if (zcMode & 1) zcWait += globaltimer() - zw0;
     }
+    if ((zcMode & 6) && !isSendNotRecv && (flags & (Recv * RoleWaitRecv)) && (flags & ZcNet) && index == 0 &&
+        connFifo != nullptr)
+      ncclShmem.groups[group].zcRecvBytes = loadSsize(&connFifo[step % NCCL_STEPS].zcSize);
 
     if (flags & (Recv * RoleWaitRecv | Send * RoleWaitSend)) {
-      if ((flags & ConnFifoEnabled) && (flags & (Send * RoleWaitSend)))
-        connFifo[step % NCCL_STEPS].size = nelts * sizeof(T);
+      if ((flags & ConnFifoEnabled) && (flags & (Send * RoleWaitSend))) {
+        size_t zsz = nelts * sizeof(T);
+        // zc fake ratio: put only zcFake/256 of the bytes on the wire (the receiver then reads stale bytes: timing only)
+        if (zcFake && (flags & ZcNet) && zsz >= 65536) zsz = ((zsz * zcFake) >> 8) & ~(size_t)15;
+        connFifo[step % NCCL_STEPS].size = zsz;
+      }
 
       void** ptrs = isSendNotRecv ? (ncclShmem.groups[group].dsts + Dst) : (ncclShmem.groups[group].srcs + Src);
       if ((flags & NetRegMode) && ((!isSendNotRecv && DirectRecv) || (isSendNotRecv && DirectSend))) {
@@ -174,6 +192,495 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
     }
   }
 
+
+  // ---- zc: fused reduce/copy with a fixed-rate exponent packer on one network peer ----
+  // K = 1: T is float, SUM.  8 elements = 4 u64 raw  ->  3 u64 of sign+mantissa (24 bit each) + u32 of 4-bit codes
+  // K = 2: bytes that are bf16 pairs, copy. 8 elements = 2 u64 raw  ->  1 u64 (8 bit each) + u32 of 4-bit codes
+  // Code c < 14: exponent base + c; 14: exponent 0 (zeros, denormals); 15: escape, the element's bits are in a patch.
+  // Packed slot: u64 count | base << 32, u64 magic | G << 32, rest[G * RW] u64, codes[G rounded up to even] u32,
+  //              patches[count] u64 (element index | bits << 32).
+  // Lossless for any data and any base. Returns false when the escapes do not fit (packDst only): the caller then
+  // writes the slice raw; the receiver tells the two apart by the number of bytes received.
+  // ---- zc brz: ring broadcast with packed slices (zc_brz.h) ----
+  struct ZbCx {
+    int tid, nworkers;
+    int* cnt;
+    Primitives* p;
+    __device__ __forceinline__ int count() { return *(volatile int*)cnt; }
+    __device__ __forceinline__ int add(int v) { return atomicAdd(cnt, v); }
+    __device__ __forceinline__ void sync() { p->subBarrier(); }
+    // zc rdz2: the workers of a warp (all 32 are workers and make the same calls). scan: the sum of v over the
+    // lanes below, tot = over the warp. ballot: bit i = p of lane i. alloc: lane 0 adds n to the shared counter, every lane gets the old value.
+    __device__ __forceinline__ uint32_t scan(uint32_t v, uint32_t& tot) {
+      const int lane = tid & 31;
+      uint32_t s = v;
+#pragma unroll
+      for (int d = 1; d < 32; d *= 2) {
+        const uint32_t u = __shfl_up_sync(0xffffffffu, s, d);
+        if (lane >= d) s += u;
+      }
+      tot = __shfl_sync(0xffffffffu, s, 31);
+      return s - v;
+    }
+    __device__ __forceinline__ uint32_t ballot(bool p) { return __ballot_sync(0xffffffffu, p); }
+    __device__ __forceinline__ int alloc(int n) {
+      int b = 0;
+      if ((tid & 31) == 0) b = atomicAdd(cnt, n);
+      return __shfl_sync(0xffffffffu, b, 0);
+    }
+  };
+  template <int Recv, int Send, int Dst>
+  __device__ __forceinline__ bool zcBrzSlice(std::false_type, int U, int& zwire, int& zpk) {
+    return false;
+  }
+  // One slice of U bytes. Every slot starts with the header (ZB_HDR bytes); the root packs or falls back to raw, the
+  // other ranks follow the header: unpack to the user output and pass the slot on as it came.
+  //   root (send, copySend):  srcs[0] user input, dsts[Dst] slot, dsts[0] user output when Dst
+  //   others (recv, recvCopySend): srcs[0] slot, dsts[0] user output, dsts[1] slot when Send
+  template <int Recv, int Send, int Dst>
+  __device__ __forceinline__ bool zcBrzSlice(std::true_type, int U, int& zwire, int& zpk) {
+    ncclShmemGroup& sg = ncclShmem.groups[group];
+    const int slot = stepSize * (int)sizeof(T);
+    ZbCx cx = {tid, nworkers, &sg.zcCount, this};
+    if (!Recv) {
+      void* src = sg.srcs[0];
+      char* pk = (char*)sg.dsts[Dst];
+      void* out = Dst ? sg.dsts[0] : nullptr;
+      const bool tryPack = U >= ZB_MINBYTES && zcBrzSkip == 0 && (((uintptr_t)src | (uintptr_t)out) & 15) == 0;
+      int np = -1;
+      if (tryPack) np = zbPackSlice(cx, src, out, pk, U, slot);
+      if (np >= 0) {
+        zcBrzPen = 0;
+        zwire = zbWire(zbLay(U), np);
+        zpk = 1;
+      } else {
+        // raw; after a slice that did not fit, skip the packer for 1, 2, 4 .. 64 slices
+        if (tryPack) {
+          zcBrzPen = zcBrzPen == 0 ? 1 : (zcBrzPen < 64 ? 2 * zcBrzPen : 64);
+          zcBrzSkip = zcBrzPen;
+        } else if (zcBrzSkip > 0) {
+          zcBrzSkip--;
+        }
+        void* zd[2];
+        zd[0] = Dst ? out : (void*)(pk + ZB_HDR);
+        zd[1] = pk + ZB_HDR;
+        reduceCopy<Unroll, RedOp, T, 0, 1, 1, 0, 1, 2, /*PreOpSrcs*/ 0>(tid, nworkers, /*redArg*/ 0, false, 1,
+                                                                         sg.srcs, 1 + Dst, zd, U);
+        if (tid == 0) *(uint64_t*)pk = 0;
+        zwire = U + ZB_HDR;
+      }
+    } else {
+      char* pk = (char*)sg.srcs[0];
+      char* fw = Send ? (char*)sg.dsts[1] : nullptr;
+      const int np = Send ? zbUnpackSlice<1>(cx, pk, fw, sg.dsts[0], U) : zbUnpackSlice<0>(cx, pk, fw, sg.dsts[0], U);
+      if (np >= 0) {
+        zwire = zbWire(zbLay(U), np);
+        zpk = 2;
+      } else {
+        void* zs[1];
+        void* zd[2];
+        zs[0] = pk + ZB_HDR;
+        zd[0] = sg.dsts[0];
+        zd[1] = fw + ZB_HDR;
+        reduceCopy<Unroll, RedOp, T, 0, 1, 1, 0, 1, 2, /*PreOpSrcs*/ 0>(tid, nworkers, /*redArg*/ 0, false, 1, zs,
+                                                                         1 + Send, zd, U);
+        if (Send && tid == 0) *(uint64_t*)fw = 0;
+        zwire = U + ZB_HDR;
+      }
+    }
+    if (Send && (flags & RoleWaitSend) && (flags & ConnFifoEnabled))
+      connFifo[(step - StepPerSlice) % NCCL_STEPS].size = zwire;
+    return true;
+  }
+
+  // ---- zc rdz: ring reduce of fp32 sums with packed partial sums (zc_rdz.h) ----
+  template <int Recv, int Send>
+  __device__ __forceinline__ bool zcRdzSlice(std::false_type, int U, int& zwire, int& zpk) {
+    return false;
+  }
+  // One slice of U bytes. Every slot starts with the header (ZB_HDR bytes).
+  //   first rank (send):         srcs[0] user input, dsts[0] slot: packs, or sends raw
+  //   others (recvReduceSend):   srcs[0] user input, srcs[1] slot in, dsts[0] slot out: unpacks, adds, packs again;
+  //                              a raw slot in is passed on raw
+  //   root (recvReduceCopy):     srcs[0] user input, srcs[1] slot in, dsts[0] user output
+  template <int Recv, int Send>
+  __device__ __forceinline__ bool zcRdzSlice(std::true_type, int U, int& zwire, int& zpk) {
+    ncclShmemGroup& sg = ncclShmem.groups[group];
+    // PreMulSum (reduce AVG): the local input is scaled by the op's scalar (1 / nRanks) before the adds, as
+    // the pre-op of FuncPreMulSum does; the packed wire format itself is untouched
+    constexpr bool ZPre = std::is_same<T, float>::value && std::is_same<RedOp, FuncPreMulSum<float>>::value;
+    constexpr int ZP = ZPre ? 1 : 0;
+    const float zmul = ZPre ? __uint_as_float((uint32_t)sg.redOpArgs) : 1.0f;
+    const int slot = stepSize * (int)sizeof(T);
+    ZbCx cx = {tid, nworkers, &sg.zcCount, this};
+    void* src = sg.srcs[0];
+    char* in = Recv ? (char*)sg.srcs[1] : nullptr;
+    char* out = (char*)sg.dsts[0];
+    const int npIn = Recv ? zrHdr(in) : 0;
+    const bool al = (((uintptr_t)src | (Send ? (uintptr_t)0 : (uintptr_t)out)) & 15) == 0;
+    void* zs[2];
+    void* zd[1];
+    zs[0] = src;
+    zs[1] = in + ZB_HDR;
+    if (Send) {
+      const bool tryPack = U >= ZR_MINBYTES && zcBrzSkip == 0 && npIn >= 0;
+      int np = -1;
+      if (tryPack) {
+        if (Recv) np = al ? zrSlice<1, 1, 1, ZP>(cx, in, npIn, src, out, U, slot, zmul) : zrSlice<1, 1, 0, ZP>(cx, in, npIn, src, out, U, slot, zmul);
+        else np = al ? zrSlice<0, 1, 1, ZP>(cx, in, 0, src, out, U, slot, zmul) : zrSlice<0, 1, 0, ZP>(cx, in, 0, src, out, U, slot, zmul);
+      }
+      if (np >= 0) {
+        zcBrzPen = 0;
+        zwire = zrWire(zrLay(U), np);
+        zpk = 1;
+      } else {
+        // raw; after a slice that did not fit, skip the packer for 1, 2, 4 .. 64 slices
+        if (tryPack) {
+          zcBrzPen = zcBrzPen == 0 ? 1 : (zcBrzPen < 64 ? 2 * zcBrzPen : 64);
+          zcBrzSkip = zcBrzPen;
+        } else if (zcBrzSkip > 0) {
+          zcBrzSkip--;
+        }
+        if (Recv && npIn >= 0) {
+          if (al) zrSlice<1, 0, 1, ZP>(cx, in, npIn, src, out + ZB_HDR, U, slot, zmul);
+          else zrSlice<1, 0, 0, ZP>(cx, in, npIn, src, out + ZB_HDR, U, slot, zmul);
+        } else {
+          zd[0] = out + ZB_HDR;
+          reduceCopy<Unroll, RedOp, T, 0, 1 + Recv, 1 + Recv, 0, 1, 1, ZP>(
+            tid, nworkers, sg.redOpArgs, false, 1 + Recv, zs, 1, zd, U / (int)sizeof(T));
+        }
+        if (tid == 0) *(uint64_t*)out = 0;
+        zwire = U + ZB_HDR;
+      }
+    } else if (npIn >= 0) {
+      if (al) zrSlice<1, 0, 1, ZP>(cx, in, npIn, src, out, U, slot, zmul);
+      else zrSlice<1, 0, 0, ZP>(cx, in, npIn, src, out, U, slot, zmul);
+      zpk = 2;
+    } else {
+      zd[0] = out;
+      reduceCopy<Unroll, RedOp, T, 0, 2, 2, 0, 1, 1, ZP>(tid, nworkers, sg.redOpArgs, false, 2, zs, 1, zd,
+                                                        U / (int)sizeof(T));
+    }
+    if (Send && (flags & RoleWaitSend) && (flags & ConnFifoEnabled))
+      connFifo[(step - StepPerSlice) % NCCL_STEPS].size = zwire;
+    return true;
+  }
+
+  // ---- zc rdz2: the same roles with the second format (zc_rdz2.h, ZC_RDZ=2) ----
+  template <int Recv, int Send>
+  __device__ __forceinline__ bool zcRdz2Slice(std::false_type, int U, int& zwire, int& zpk) {
+    return false;
+  }
+  // The workers of this block in the pool of the P blocks of the channel (P = 1: the block alone, as ZbCx).
+  // ZC_MB_N in device.h: what the blocks share.
+  struct ZbCx2 {
+    int tid, nworkers;  // in the pool
+    int* cnt;
+    int* cntS;  // P > 1: the copy of the counter in the shared memory of this block, made when the slice is joined
+    Primitives* p;
+    uint32_t* mb;
+    int P;
+    uint32_t seq;  // the command of the slice (thread 0 only)
+    uint64_t t0;   // when it was posted (ZC_PROF)
+    __device__ __forceinline__ int count() { return *(volatile int*)cntS; }
+    __device__ __forceinline__ int add(int v) { return atomicAdd(cnt, v); }
+    // the end of a slice: the workers of this block, then the helpers
+    __device__ __forceinline__ void sync() {
+      p->subBarrier();
+      if (P > 1) {
+        if (tid == 0) {
+          const bool zp = p->zcMode & 1;
+          uint64_t t1 = 0;
+          if (zp) t1 = globaltimer();
+          for (int q = 1; q < P; q++) {
+            int spins = 0, abort = 0;
+            while (*(volatile uint32_t*)(mb + ZC_MB_DONE(q)) != seq) {
+              if (checkAbort(abort, 1, spins)) break;
+            }
+          }
+          *(volatile int*)cntS = *(volatile int*)cnt;
+          if (zp) {
+            uint64_t* zs = ncclShmem.comm.zcStats + ncclShmem.channelId * ZC_STAT_N;
+            zs[11] += globaltimer() - t1;
+            zs[19] += t1 - t0;
+          }
+        }
+        p->subBarrier();
+      }
+    }
+    __device__ __forceinline__ uint32_t scan(uint32_t v, uint32_t& tot) {
+      const int lane = tid & 31;
+      uint32_t s = v;
+#pragma unroll
+      for (int d = 1; d < 32; d *= 2) {
+        const uint32_t u = __shfl_up_sync(0xffffffffu, s, d);
+        if (lane >= d) s += u;
+      }
+      tot = __shfl_sync(0xffffffffu, s, 31);
+      return s - v;
+    }
+    __device__ __forceinline__ uint32_t ballot(bool p) { return __ballot_sync(0xffffffffu, p); }
+    __device__ __forceinline__ int alloc(int n) {
+      int b = 0;
+      if ((tid & 31) == 0) b = atomicAdd(cnt, n);
+      return __shfl_sync(0xffffffffu, b, 0);
+    }
+  };
+  // zr2Slice on the pool: thread 0 posts the command of the slice to the helpers first; a slice without packed
+  // output (which has no count to wait for) is joined here
+  template <int In, int Out, int Al, int Pre = 0>
+  __device__ __forceinline__ int zr2Run(ZbCx2& cx, const void* in, const void* src, void* out, int U, int slot,
+                                       float mul = 1.0f) {
+    if (cx.P > 1 && tid == 0) {
+      uint32_t* mb = cx.mb;
+      const uint32_t s = *(volatile uint32_t*)mb + 1;
+      if (zcMode & 1) {
+        cx.t0 = globaltimer();
+        *(uint64_t*)(mb + ZC_MB_T0) = cx.t0;
+      }
+      mb[1] = In | (Out << 1) | (Al << 2) | (Pre << 3);
+      mb[5] = Pre ? __float_as_uint(mul) : 0;
+      mb[2] = (uint32_t)U;
+      mb[3] = (uint32_t)slot;
+      mb[4] = (uint32_t)nworkers | ((uint32_t)(cx.nworkers - nworkers) / (cx.P - 1)) << 16;
+      *(uint64_t*)(mb + 6) = (uint64_t)(uintptr_t)in;
+      *(uint64_t*)(mb + 8) = (uint64_t)(uintptr_t)src;
+      *(uint64_t*)(mb + 10) = (uint64_t)(uintptr_t)out;
+      mb[ZC_MB_CNT] = 0;
+      __threadfence();
+      *(volatile uint32_t*)mb = s;
+      cx.seq = s;
+    }
+    if (cx.P > 1) subBarrier();  // the counter is reset before a worker of this block uses it
+    const int n = zr2Slice<In, Out, Al, 0, Pre>(cx, in, src, out, U, slot, nullptr, nullptr, mul);
+    if (!Out && cx.P > 1) cx.sync();
+    return n;
+  }
+  template <int Recv, int Send>
+  __device__ __forceinline__ bool zcRdz2Slice(std::true_type, int U, int& zwire, int& zpk) {
+    ncclShmemGroup& sg = ncclShmem.groups[group];
+    constexpr bool ZPre = std::is_same<T, float>::value && std::is_same<RedOp, FuncPreMulSum<float>>::value;
+    constexpr int ZP = ZPre ? 1 : 0;
+    const float zmul = ZPre ? __uint_as_float((uint32_t)sg.redOpArgs) : 1.0f;
+    const int slot = stepSize * (int)sizeof(T);
+    const int zP = (int)gridDim.x / __popcll(ncclShmem.args.channelMask);
+    uint32_t* zmb = ncclShmem.comm.zcMb + ncclShmem.channelId * ZC_MB_N;
+    // the pool: the workers of this block first, then those of the helpers (which may have fewer warps)
+    const int zWh = zP > 1 ? max(nworkers - WARP_SIZE * ncclShmem.comm.zcMbLess, WARP_SIZE) : 0;
+    ZbCx2 cx = {tid, nworkers + (zP - 1) * zWh, zP > 1 ? (int*)(zmb + ZC_MB_CNT) : &sg.zcCount, &sg.zcCount, this, zmb, zP, 0, 0};
+    void* src = sg.srcs[0];
+    char* in = Recv ? (char*)sg.srcs[1] : nullptr;
+    char* out = (char*)sg.dsts[0];
+    const int nIn = Recv ? zr2Hdr(in) : 0;
+    const bool al = (((uintptr_t)src | (Send ? (uintptr_t)0 : (uintptr_t)out)) & 15) == 0;
+    void* zs[2];
+    void* zd[1];
+    zs[0] = src;
+    zs[1] = in + ZB_HDR;
+    if (Send) {
+      // the threads of a warp work together (scan / alloc): whole warps of workers only
+      const bool tryPack = U >= ZR_MINBYTES && zcBrzSkip == 0 && nIn >= 0 && (nworkers & 31) == 0;
+      int np = -1;
+      if (tryPack) {
+        if (Recv) np = al ? zr2Run<1, 1, 1, ZP>(cx, in, src, out, U, slot, zmul) : zr2Run<1, 1, 0, ZP>(cx, in, src, out, U, slot, zmul);
+        else np = al ? zr2Run<0, 1, 1, ZP>(cx, in, src, out, U, slot, zmul) : zr2Run<0, 1, 0, ZP>(cx, in, src, out, U, slot, zmul);
+      }
+      if (np >= 0) {
+        zcBrzPen = 0;
+        zwire = zr2Wire(zr2Lay(U), np);
+        zpk = 1;
+      } else {
+        // raw; after a slice that did not fit, skip the packer for 1, 2, 4 .. 64 slices
+        if (tryPack) {
+          zcBrzPen = zcBrzPen == 0 ? 1 : (zcBrzPen < 64 ? 2 * zcBrzPen : 64);
+          zcBrzSkip = zcBrzPen;
+        } else if (zcBrzSkip > 0) {
+          zcBrzSkip--;
+        }
+        if (Recv && nIn >= 0) {
+          if (al) zr2Run<1, 0, 1, ZP>(cx, in, src, out + ZB_HDR, U, slot, zmul);
+          else zr2Run<1, 0, 0, ZP>(cx, in, src, out + ZB_HDR, U, slot, zmul);
+        } else {
+          zd[0] = out + ZB_HDR;
+          reduceCopy<Unroll, RedOp, T, 0, 1 + Recv, 1 + Recv, 0, 1, 1, ZP>(
+            tid, nworkers, sg.redOpArgs, false, 1 + Recv, zs, 1, zd, U / (int)sizeof(T));
+        }
+        if (tid == 0) *(uint64_t*)out = 0;
+        zwire = U + ZB_HDR;
+      }
+    } else if (nIn >= 0) {
+      if (al) zr2Run<1, 0, 1, ZP>(cx, in, src, out, U, slot, zmul);
+      else zr2Run<1, 0, 0, ZP>(cx, in, src, out, U, slot, zmul);
+      zpk = 2;
+    } else {
+      zd[0] = out;
+      reduceCopy<Unroll, RedOp, T, 0, 2, 2, 0, 1, 1, ZP>(tid, nworkers, sg.redOpArgs, false, 2, zs, 1, zd,
+                                                          U / (int)sizeof(T));
+    }
+    if (Send && (flags & RoleWaitSend) && (flags & ConnFifoEnabled))
+      connFifo[(step - StepPerSlice) % NCCL_STEPS].size = zwire;
+    return true;
+  }
+
+  // zc skip: touch user memory only (read src and/or write dst), 64 bytes per thread per iteration
+  __device__ __forceinline__ void zcTouch(void* src, void* dst, size_t nBytes) {
+    const size_t n = nBytes / 64;
+    uint64_t a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (size_t i = tid; i < n; i += nworkers) {
+      if (src) {
+        uint64_t* p = (uint64_t*)src + i * 8;
+        for (int k = 0; k < 8; k++) a[k] = ld_volatile_global(p + k);
+      }
+      if (dst) {
+        uint64_t* q = (uint64_t*)dst + i * 8;
+        for (int k = 0; k < 8; k++) q[k] = a[k];
+      }
+    }
+  }
+
+  template <int K>
+  __device__ __forceinline__ uint64_t zcAdd(uint64_t a, uint64_t b) {
+    if (K != 1) return a;
+    uint32_t lo = __float_as_uint(__uint_as_float((uint32_t)a) + __uint_as_float((uint32_t)b));
+    uint32_t hi = __float_as_uint(__uint_as_float((uint32_t)(a >> 32)) + __uint_as_float((uint32_t)(b >> 32)));
+    return (uint64_t)lo | ((uint64_t)hi << 32);
+  }
+  static __device__ __forceinline__ int zcPatchCap(int G) { return G / 2 - 8; }
+  template <int K>
+  static __device__ __forceinline__ int zcWireBytes(int G, int count) {
+    constexpr int RW = (K == 1) ? 3 : 1;
+    return (16 + G * RW * 8 + ((G + 1) & ~1) * 4 + count * 8 + 15) & ~15;
+  }
+
+  template <int K>
+  __device__ __forceinline__ bool zcOp(int nSrcs, void** srcs, int nDsts, void** dsts, int packSrc, int packDst,
+                                       int nBytes) {
+    constexpr int W = (K == 1) ? 4 : 2;
+    constexpr int RW = (K == 1) ? 3 : 1;
+    const int G = nBytes / (8 * W);
+    const int pcap = zcPatchCap(G);
+    ncclShmemGroup& sg = ncclShmem.groups[group];
+    uint32_t base = 0, cnt = 0;
+    uint64_t* pk = (uint64_t*)(packSrc >= 0 ? srcs[packSrc] : dsts[packDst]);
+    uint64_t* prest = pk + 2;
+    uint32_t* pcodes = (uint32_t*)(prest + (size_t)G * RW);
+    uint64_t* ppatch = (uint64_t*)(pcodes + ((G + 1) & ~1));
+    if (packSrc >= 0) {
+      uint64_t h0 = ld_volatile_global(pk);
+      cnt = (uint32_t)h0;
+      base = (uint32_t)(h0 >> 32);
+    } else {
+      base = (uint32_t)sg.zcBase;
+    }
+    uint32_t mx = 0;
+    int lesc = 0;
+    for (int g = tid; g < G; g += nworkers) {
+      uint64_t acc[4] = {0, 0, 0, 0};
+      for (int s = 0; s < nSrcs; s++) {
+        uint64_t v[4] = {0, 0, 0, 0};
+        if (s == packSrc) {
+          uint64_t r[3] = {0, 0, 0};
+          for (int i = 0; i < RW; i++) r[i] = ld_volatile_global(prest + (size_t)g * RW + i);
+          uint32_t c = ld_volatile_global<4>(cvta_to_global(pcodes + g)).native;
+          for (int k = 0; k < 8; k++) {
+            uint32_t ck = (c >> (4 * k)) & 15;
+            uint32_t e = ck < 14 ? base + ck : 0;
+            if (K == 1) {
+              int off = 24 * k;
+              uint64_t rr = r[off >> 6] >> (off & 63);
+              if ((off & 63) > 40) rr |= r[(off >> 6) + 1] << (64 - (off & 63));
+              uint32_t x = ((uint32_t)((rr >> 23) & 1) << 31) | (e << 23) | ((uint32_t)rr & 0x7fffff);
+              if (ck == 15) x = 0;
+              v[k >> 1] |= (uint64_t)x << (32 * (k & 1));
+            } else {
+              uint32_t rr = (uint32_t)(r[0] >> (8 * k)) & 0xff;
+              uint32_t x = ((rr >> 7) << 15) | (e << 7) | (rr & 0x7f);
+              if (ck == 15) x = 0;
+              v[k >> 2] |= (uint64_t)x << (16 * (k & 3));
+            }
+          }
+        } else {
+          uint64_t* p = (uint64_t*)srcs[s] + (size_t)g * W;
+          for (int w = 0; w < W; w++) v[w] = ld_volatile_global(p + w);
+        }
+        if (s == 0) {
+          for (int w = 0; w < W; w++) acc[w] = v[w];
+        } else {
+          for (int w = 0; w < W; w++) acc[w] = zcAdd<K>(acc[w], v[w]);
+        }
+      }
+      for (int d = 0; d < nDsts; d++) {
+        if (d == packDst) {
+          uint64_t r[3] = {0, 0, 0};
+          uint32_t c = 0;
+          for (int k = 0; k < 8; k++) {
+            uint32_t x, e;
+            if (K == 1) {
+              x = (uint32_t)(acc[k >> 1] >> (32 * (k & 1)));
+              e = (x >> 23) & 0xff;
+            } else {
+              x = (uint32_t)(acc[k >> 2] >> (16 * (k & 3))) & 0xffff;
+              e = (x >> 7) & 0xff;
+            }
+            mx = mx > e ? mx : e;
+            uint32_t ck = e == 0 ? 14 : (e - base < 14u ? e - base : 15);
+            if (ck == 15) {
+              if (lesc < 32) {
+                int slot = atomicAdd(&sg.zcCount, 1);
+                if (slot < pcap) ppatch[slot] = (uint64_t)(uint32_t)(8 * g + k) | ((uint64_t)x << 32);
+              }
+              lesc++;
+            }
+            c |= ck << (4 * k);
+            if (K == 1) {
+              uint64_t rr = ((uint64_t)(x >> 31) << 23) | (x & 0x7fffff);
+              int off = 24 * k;
+              r[off >> 6] |= rr << (off & 63);
+              if ((off & 63) > 40) r[(off >> 6) + 1] |= rr >> (64 - (off & 63));
+            } else {
+              r[0] |= (uint64_t)(((x >> 15) << 7) | (x & 0x7f)) << (8 * k);
+            }
+          }
+          for (int i = 0; i < RW; i++) prest[(size_t)g * RW + i] = r[i];
+          pcodes[g] = c;
+        } else {
+          uint64_t* p = (uint64_t*)dsts[d] + (size_t)g * W;
+          for (int w = 0; w < W; w++) p[w] = acc[w];
+        }
+      }
+    }
+    if (packDst >= 0) {
+      if (lesc > 32) atomicAdd(&sg.zcCount, pcap + 1); // this thread stopped recording: force the raw fallback
+      atomicMax(&sg.zcMaxExp, (int)mx);
+      subBarrier();
+      int c = sg.zcCount;
+      if (c > pcap) return false;
+      if (tid == 0) {
+        pk[0] = (uint64_t)(uint32_t)c | ((uint64_t)base << 32);
+        pk[1] = 0x7a63ull | ((uint64_t)(uint32_t)G << 32);
+      }
+      return true;
+    }
+    if (cnt > 0) {
+      // escaped elements were decoded as 0 above: every other source is still intact (x + 0), redo them from the patch
+      subBarrier();
+      for (uint32_t j = tid; j < cnt; j += nworkers) {
+        uint64_t ent = ld_volatile_global(ppatch + j);
+        uint32_t idx = (uint32_t)ent, x = (uint32_t)(ent >> 32);
+        if (K == 1) {
+          float f = __uint_as_float(x);
+          for (int s = 0; s < nSrcs; s++) {
+            if (s != packSrc) f += __uint_as_float(ld_volatile_global<4>(cvta_to_global((uint32_t*)srcs[s] + idx)).native);
+          }
+          for (int d = 0; d < nDsts; d++) ((uint32_t*)dsts[d])[idx] = __float_as_uint(f);
+        } else {
+          for (int d = 0; d < nDsts; d++) ((uint16_t*)dsts[d])[idx] = (uint16_t)x;
+        }
+      }
+    }
+    return true;
+  }
+
   template <int DirectRecv1, int DirectSend1, int Recv, int Send, int SrcBuf, int DstBuf>
   __device__ __forceinline__ void genericOp(intptr_t srcIx, intptr_t dstIx, int nelem, bool postOp) {
     constexpr int DirectRecv = 1 && Direct && DirectRecv1;
@@ -224,9 +731,22 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
           T* userOutput = (T*)ncclShmem.groups[group].userOutput;
           if (Src) ncclShmem.groups[group].srcs[0] = (SrcBuf == Input ? userInput : userOutput) + srcIx + offset;
           if (Dst) ncclShmem.groups[group].dsts[0] = (DstBuf == Input ? userInput : userOutput) + dstIx + offset;
+          if (zcBrz) ncclShmem.groups[group].zcCount = 0;
+          if (zcMode & 6) {
+            ncclShmemGroup& sg = ncclShmem.groups[group];
+            if (sg.zcMaxExp > 0) sg.zcBase = sg.zcMaxExp > 14 ? sg.zcMaxExp - 13 : 1;
+            sg.zcCount = 0;
+            sg.zcMaxExp = 0;
+          }
         }
+        const bool zp = zcMode & 1;
+        int zpk = 0, zwire = 0;
+        uint64_t z0 = 0, z1 = 0, z2 = 0, z3 = 0;
+        if (zp) z0 = globaltimer();
         waitPeer<DirectRecv, DirectSend, Recv, Send, Src, Dst>(srcIx, dstIx, offset, sliceSize);
+        if (zp) z1 = globaltimer();
         subBarrier();
+        if (zp) z2 = globaltimer();
         /* if user abort the kernel, we don't need to actually perform copy/reduce; just set size
          * to 0 to avoid unnecessary workload. */
         int workSize = ncclShmem.aborted ? 0 : sliceSize;
@@ -263,11 +783,67 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
               tid, nworkers, ncclShmem.groups[group].redOpArgs, postOp, Recv * fan.nrecv() + Src,
               ncclShmem.groups[group].srcs, 1, ncclShmem.groups[group].dsts, workSize);
           } else {
+            // zc burn: redo the whole reduce/copy of this slice (send | recv << 8 extra times) on network hops
+            int zrep = 1;
+            if (zcBurn && ncclShmem.groups[group].srcs[0] != ncclShmem.groups[group].dsts[0]) {
+              if (Send && ncclShmem.groups[group].zcNetSend) zrep += zcBurn & 0xff;
+              if (Recv && ncclShmem.groups[group].zcNetRecv) zrep += (zcBurn >> 8) & 0xff;
+            }
+            bool zdone = false;
+            constexpr bool ZPre = std::is_same<T, float>::value && std::is_same<RedOp, FuncPreMulSum<float>>::value;
+            constexpr int ZK = (std::is_same<T, float>::value &&
+                                (std::is_same<RedOp, FuncSum<float>>::value || ZPre)) ? 1 :
+                               std::is_same<T, int8_t>::value ? 2 : 0;
+            const int zbytes = workSize * (int)sizeof(T);
+            if (ZK == 2 && ZcB == 1 && MultimemSrcs == 0 && MultimemDsts == 0 && !DirectRecv && !DirectSend &&
+                (Recv ? Dst : (Send && Src)))
+              zdone = zcBrzSlice<Recv, Send, Dst>(std::integral_constant<bool, (ZK == 2 && ZcB == 1)>(), zbytes, zwire, zpk);
+            if (ZK == 1 && ZcB == 2 && MultimemSrcs == 0 && MultimemDsts == 0 && !DirectRecv && !DirectSend && Src &&
+                (Send ? !Dst : (Recv && Dst)))
+              zdone = zcRdzSlice<Recv, Send>(std::integral_constant<bool, (ZK == 1 && ZcB == 2)>(), zbytes, zwire, zpk);
+            if (ZK == 1 && ZcB == 3 && MultimemSrcs == 0 && MultimemDsts == 0 && !DirectRecv && !DirectSend && Src &&
+                (Send ? !Dst : (Recv && Dst)))
+              zdone = zcRdz2Slice<Recv, Send>(std::integral_constant<bool, (ZK == 1 && ZcB == 3)>(), zbytes, zwire, zpk);
+            if (!zdone && ZK != 0 && !ZPre && MultimemSrcs == 0 && MultimemDsts == 0 && (zcMode & (ZK == 1 ? 2 : 4)) &&
+                zbytes >= 65536 &&
+                zbytes % (ZK == 1 ? 32 : 16) == 0) {
+              ncclShmemGroup& sg = ncclShmem.groups[group];
+              const int zns = Recv * fan.nrecv() + Src, znd = Send * fan.nsend() + Dst;
+              const bool znr = Recv && sg.zcNetRecv, znsd = Send && sg.zcNetSend;
+              bool zal = (ZK == 1 || zns == 1) && fan.nrecv() <= 1 && fan.nsend() <= 1;
+              for (int i = 0; i < zns; i++) zal &= ((uintptr_t)sg.srcs[i] & 7) == 0;
+              for (int i = 0; i < znd; i++) zal &= ((uintptr_t)sg.dsts[i] & 7) == 0;
+              const int zG = zbytes / (ZK == 1 ? 32 : 16);
+              if (znr) {
+                // packed iff fewer bytes than the raw slice arrived
+                if (sg.zcRecvBytes > 0 && sg.zcRecvBytes != zbytes) {
+                  zdone = zcOp<ZK == 1 ? 1 : 2>(zns, sg.srcs, znd, sg.dsts, Src, -1, zbytes);
+                  zpk = 2;
+                }
+              } else if (znsd && zal) {
+                zdone = zcOp<ZK == 1 ? 1 : 2>(zns, sg.srcs, znd, sg.dsts, -1, Dst, zbytes);
+                if (zdone) {
+                  zpk = 1;
+                  zwire = zcWireBytes<ZK == 1 ? 1 : 2>(zG, sg.zcCount);
+                  if (flags & RoleWaitSend) connFifo[(step - StepPerSlice) % NCCL_STEPS].size = zwire;
+                }
+              }
+            }
+            int zfull = workSize;
+            if (zcSkip && zbytes >= 65536 && (Recv || Send)) zfull = (int)(((int64_t)workSize * zcSkip) >> 8) & ~63;
+            if (!zdone)
+            for (int zi = 0; zi < zrep; zi++)
             reduceCopy<Unroll, RedOp, T, MultimemSrcs, Recv + Src, Recv * MaxRecv + Src, MultimemDsts, Send + Dst,
                        Send * MaxSend + Dst, PreOpSrcs>(tid, nworkers, ncclShmem.groups[group].redOpArgs, postOp,
                                                         Recv * fan.nrecv() + Src, ncclShmem.groups[group].srcs,
                                                         Send * fan.nsend() + Dst, ncclShmem.groups[group].dsts,
-                                                        workSize);
+                                                        zfull);
+            if (zfull < workSize) {
+              const size_t zoff = (size_t)zfull * sizeof(T), znb = (size_t)(workSize - zfull) * sizeof(T);
+              void* zs = Src ? (void*)((char*)ncclShmem.groups[group].srcs[0] + zoff) : nullptr;
+              void* zd = Dst ? (void*)((char*)ncclShmem.groups[group].dsts[0] + zoff) : nullptr;
+              if (zs != zd) zcTouch(zs, zd, znb);
+            }
           }
         } else {
           // we will come here when calling prims.directSend with net peer,
@@ -275,8 +851,38 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
           // skip data flush.
           workSize = 0;
         }
+        if (zp) z3 = globaltimer();
         barrier(); // This barrier has a counterpart in following loop
         postPeer<Recv, Send>(0 < workSize);
+        if (zp && (size_t)sliceSize * sizeof(T) >= 65536) {
+          // zc counters per channel: 0 recv-wait ns | 1 send-wait ns | 2 sync ns | 3 copy ns | 4 barrier+post ns |
+          // 5 slices | 6 bytes | 7 recv is net | 8 send is net | 9 total ns | 10 packed wire bytes |
+          // 12 slices with Recv | 13 slices with Send | 14 slices sent packed | 15 slices received packed
+          uint64_t z4 = globaltimer();
+          uint64_t* zs = ncclShmem.comm.zcStats + ncclShmem.channelId * ZC_STAT_N;
+          if (tid == 0) {
+            zs[2] += z2 - z1;
+            zs[3] += z3 - z2;
+            zs[4] += z4 - z3;
+            zs[5] += 1;
+            zs[6] += (uint64_t)sliceSize * sizeof(T);
+            zs[9] += z4 - z0;
+            zs[12] += Recv;
+            zs[13] += Send;
+            zs[10] += zwire;
+            zs[14] += zpk == 1;
+            zs[15] += zpk == 2;
+          }
+          if (flags & RoleWaitRecv) {
+            zs[0] += zcWait;
+            zs[7] = (flags & ZcNet) ? 1 : 0;
+          }
+          if (flags & RoleWaitSend) {
+            zs[1] += zcWait;
+            zs[8] = (flags & ZcNet) ? 1 : 0;
+          }
+        }
+        zcWait = 0;
         offset += sliceSize;
         slice += 1;
         // Yes, for some template arguments this code will be unreachable.  That's fine.
@@ -492,6 +1098,8 @@ private:
       // WaitRecv role saves since that's who needs it in setDataPtrs()
       if ((flags & PatMode) == 0) ncclShmem.groups[group].recvConns[index] = conn;
       flags |= (conn->flags & NCCL_NVLS_MIN_POLL) ? NvlsMinPolling : 0;
+      if (conn->flags & NCCL_ZC_NET) flags |= ZcNet;
+      if (index == 0) ncclShmem.groups[group].zcNetRecv = (conn->flags & NCCL_ZC_NET) ? 1 : 0;
       connStepPtr = conn->tail;
       connStepCache = loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
@@ -543,6 +1151,8 @@ private:
       // WaitSend role saves since that's who needs it in setDataPtrs()
       if ((flags & PatMode) == 0) ncclShmem.groups[group].sendConns[index] = conn;
       flags |= (conn->flags & NCCL_NVLS_MIN_POLL) ? NvlsMinPolling : 0;
+      if (conn->flags & NCCL_ZC_NET) flags |= ZcNet;
+      if (index == 0) ncclShmem.groups[group].zcNetSend = (conn->flags & NCCL_ZC_NET) ? 1 : 0;
       connStepPtr = conn->head;
       connStepCache = loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
@@ -620,6 +1230,13 @@ public:
     int peer = -1;
     flags = 0;
     index = -1;
+#if ZC_EXP
+    zcMode = ncclShmem.comm.zcMode;
+    zcFake = ncclShmem.comm.zcFake;
+    zcBurn = ncclShmem.comm.zcBurn;
+    zcSkip = ncclShmem.comm.zcSkip;
+#endif
+    zcWait = 0;
     if (mode == primsModeDefault) {
       // Connect to ranks in sendPeers/recvPeers
       // For send operations, we need an extra warp to overlap the threadfence and the copy
@@ -632,6 +1249,14 @@ public:
       // coverity[dead_error_line]
       while (nsend < MaxSend && sendPeers[nsend] != -1) nsend++;
       this->fan = Fan(nrecv, nsend);
+      if (tid == 0) {
+        if (nrecv == 0) ncclShmem.groups[group].zcNetRecv = 0;
+        if (nsend == 0) ncclShmem.groups[group].zcNetSend = 0;
+        ncclShmem.groups[group].zcCount = 0;
+        ncclShmem.groups[group].zcMaxExp = 0;
+        ncclShmem.groups[group].zcBase = 0;
+        ncclShmem.groups[group].zcRecvBytes = 0;
+      }
 
       constexpr int ThreadPerSync =
         // NVLS may have an arity > 8. In that case increase the size of the groups

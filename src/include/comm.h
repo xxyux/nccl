@@ -255,6 +255,9 @@ struct ncclTaskColl {
   // Inclusive channel range this task ran on; mirrors devWork->channelLo/Hi.
   uint8_t channelLo;
   uint8_t channelHi;
+  uint64_t* zcProg;   // zc bzip: progress words, one per channel (nullptr = off)
+  uint64_t* zcLayout; // zc bzip: the scheduler reports {nParts, countLo, countMid, countHi} here
+  uint8_t zcBrz;      // zc brz: pack the slices of this broadcast inside the ring kernel
 
   // Per-collective config related members
   bool aggIsolate; // Whether task needs to be isolated from aggregation because of config options.
@@ -292,6 +295,9 @@ struct ncclTaskBcast {
   void* eventHandle;
   uint8_t nChannels;
   uint64_t profilerTag; // Per-call profiler annotation (0 == untagged)
+  uint64_t* zcProg; // zc bzip: progress words, one per part (nullptr = off)
+  uint64_t* zcLayout; // zc bzip: the scheduler reports {nParts, countLo, countMid, countHi} here
+  uint8_t zcBrz;      // zc brz: pack the slices of this broadcast inside the ring kernel
 };
 
 struct ncclTaskP2p {
@@ -385,6 +391,8 @@ struct ncclKernelPlan {
   // Source of ncclTaskP2p::p2pPairId; incremented per addP2pToPlan() call.
   uint16_t p2pPairCounter;
   int threadPerBlock;
+  int zcBlocks;      // zc rdz2: blocks per channel asked for by a packed reduce of this plan (ZC_RDZ_BLOCKS)
+  void* zcBlocksFn;  // zc rdz2: the kernel of that reduce: only this kernel knows what to do with the extra blocks
   int cgaClusterSize;  // per-launch CGA cluster size; defaults to comm->config.cgaClusterSize
   cudaEvent_t launchCompletionEvent;
 
@@ -873,6 +881,7 @@ struct ncclComm {
   struct ncclIntruQueue<struct ncclMemManagerTask, &ncclMemManagerTask::next> suspendTaskQueue;
   struct ncclIntruQueue<struct ncclMemManagerTask, &ncclMemManagerTask::next> resumeTaskQueue;
 
+  int zcPipe;  // ZC_RDZ_PIPE as the device sees it; bit 28 adds proxy steps (calcCollChunking)
   uint64_t endMagic;
 };
 

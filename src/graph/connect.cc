@@ -5,6 +5,7 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
+#include <vector>
 #include "comm.h"
 #include "device.h"
 #include "graph.h"
@@ -325,14 +326,25 @@ static ncclResult_t connectNvls(struct ncclComm* comm, int* nvlsHeads, int nHead
 }
 
 // Legacy naming
+NCCL_PARAM(ZcRingPerm, "ZC_RINGPERM", 0);
 NCCL_PARAM(MinNrings, "MIN_NRINGS", -2);
 NCCL_PARAM(MaxNrings, "MAX_NRINGS", -2);
 // New naming
 NCCL_PARAM(MinNchannels, "MIN_NCHANNELS", -2);
 NCCL_PARAM(MaxNchannels, "MAX_NCHANNELS", -2);
 
+// zc75: on B (x86 build: B300, 8 NICs a node) 48 channels by default, as NCCL_MIN_NCHANNELS=NCCL_MAX_NCHANNELS=48: the
+// LL128 ring's 256 MiB reduce 1.080 -> 0.744 ms on B4 (lt_b4_t1), eb's 65 reduces of 423 MiB 130.8 -> 81.8 ms (b4ld_n1).
+// The GB build (aarch64) keeps NCCL's channel count. The NCCL_MIN/MAX_NCHANNELS (and _NRINGS) environment still wins.
+#if defined(__x86_64__)
+#define ZC_DEF_NCHANNELS 48
+#else
+#define ZC_DEF_NCHANNELS 0
+#endif
+int ncclMaxNchannels();
 int ncclMinNchannels() {
   int minNchannels = 0;
+  if (ZC_DEF_NCHANNELS > 0) minNchannels = std::min(ZC_DEF_NCHANNELS, ncclMaxNchannels());
   if (ncclParamMinNrings() != -2) minNchannels = ncclParamMinNrings();
   if (ncclParamMinNchannels() != -2) minNchannels = ncclParamMinNchannels();
   if (minNchannels > MAXCHANNELS) {
@@ -346,7 +358,7 @@ int ncclMinNchannels() {
 extern int64_t ncclParamWorkArgsBytes();
 
 int ncclMaxNchannels() {
-  int maxNchannels = MAXCHANNELS;
+  int maxNchannels = ZC_DEF_NCHANNELS > 0 ? ZC_DEF_NCHANNELS : MAXCHANNELS;
   if (ncclParamMaxNrings() != -2) maxNchannels = ncclParamMaxNrings();
   if (ncclParamMaxNchannels() != -2) maxNchannels = ncclParamMaxNchannels();
   maxNchannels = std::min(maxNchannels, ncclDevMaxChannelsForArgsBytes(ncclParamWorkArgsBytes()));
@@ -518,6 +530,87 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
     comm->collChannels = std::min(comm->collChannels, comm->nChannels);
   }
 
+  // NCCL_ZC_RINGPERM=1 or ZC_SEGS bit 16, all ranks in one NVLink domain: channel c runs ring 0 with a stride s
+  // coprime to nRanks (x -> x + s along ring 0), the strides in turn over the channels. A reduce carries ever less
+  // compressible partial sums along its ring, so with one ring for all channels the rank just before the root writes
+  // the most bytes and sets the pace; with these rings every rank has about the mean load for any root, through the
+  // same peers' bandwidth over the switch. ZC_SEGS bit 17: ring 0 with the ranks after rank 0 rotated by c instead
+  // (balanced for root 0 only).
+  {
+    const char* zs = getenv("ZC_SEGS");
+    const int zv = zs ? atoi(zs) : 0;
+    const int mode = (zv & 131072) ? 2 : (ncclParamZcRingPerm() || (zv & 65536)) ? 1 : 0;
+    if (mode && comm->nRanks > 2 && (comm->nNodes == 1 || (comm->MNNVL && comm->clique.size == comm->nRanks))) {
+      const int n = comm->nRanks;
+      std::vector<int> base(n), strides, order(n);
+      base[0] = 0;
+      for (int i = 1; i < n; i++) base[i] = ringNext[base[i - 1]];
+      for (int st = 1; st < n; st++) {
+        int a = st, b = n;
+        while (b) { const int t = a % b; a = b; b = t; }
+        if (a == 1) strides.push_back(st);
+      }
+      for (int c = 0; c < nChannels; c++) {
+        if (mode == 1) {
+          const int st = strides[c % strides.size()];
+          for (int i = 0; i < n; i++) order[i] = base[(int)((long)i * st % n)];
+        } else {
+          order[0] = 0;
+          for (int i = 1; i < n; i++) order[i] = base[1 + (i - 1 + c) % (n - 1)];
+        }
+        for (int i = 0; i < n; i++) {
+          ringNext[c * n + order[i]] = order[(i + 1) % n];
+          ringPrev[c * n + order[(i + 1) % n]] = order[i];
+        }
+        comm->channels[c].ring.prev = ringPrev[c * n + comm->rank];
+        comm->channels[c].ring.next = ringNext[c * n + comm->rank];
+      }
+      INFO(NCCL_INIT, "zc ring perm %s: %d channels, %zu strides", mode == 1 ? "stride" : "rotate", nChannels,
+           strides.size());
+    } else if (mode == 1 && comm->nNodes > 2 && !comm->MNNVL) {
+      // Over the network: the same with the nodes. Each channel's ring visits the nodes as segments (entry GPU ..
+      // exit GPU, the NIC of the channel at both ends); the segments are kept and visited with a node stride
+      // coprime to nNodes, so which node comes last before the root changes with the channel.
+      const int n = comm->nRanks, N = comm->nNodes;
+      std::vector<int> strides, order;
+      for (int st = 1; st < N; st++) {
+        int a = st, b = N;
+        while (b) { const int t = a % b; a = b; b = t; }
+        if (a == 1) strides.push_back(st);
+      }
+      int permuted = 0;
+      for (int c = 0; c < nChannels; c++) {
+        int* nx = ringNext + c * n;
+        int* pv = ringPrev + c * n;
+        int x = 0;
+        for (int i = 0; i < n && comm->rankToNode[pv[x]] == comm->rankToNode[x]; i++) x = pv[x];
+        std::vector<std::vector<int>> seg;
+        std::vector<char> seen(N, 0);
+        bool ok = true;
+        for (int i = 0; i < n && ok; i++, x = nx[x]) {
+          const int node = comm->rankToNode[x];
+          if (seg.empty() || comm->rankToNode[seg.back().back()] != node) {
+            if (seen[node]) ok = false;
+            seen[node] = 1;
+            seg.emplace_back();
+          }
+          seg.back().push_back(x);
+        }
+        if (!ok || (int)seg.size() != N) continue;
+        const int st = strides[c % strides.size()];
+        order.clear();
+        for (int i = 0; i < N; i++) order.insert(order.end(), seg[(long)i * st % N].begin(), seg[(long)i * st % N].end());
+        for (int i = 0; i < n; i++) {
+          nx[order[i]] = order[(i + 1) % n];
+          pv[order[(i + 1) % n]] = order[i];
+        }
+        comm->channels[c].ring.prev = pv[comm->rank];
+        comm->channels[c].ring.next = nx[comm->rank];
+        permuted++;
+      }
+      INFO(NCCL_INIT, "zc ring perm nodes: %d of %d channels, %zu node strides", permuted, nChannels, strides.size());
+    }
+  }
   // Create rings array and check all is fine
   NCCLCHECKGOTO(ncclBuildRings(nChannels, rings, comm->rank, comm->nRanks, ringPrev, ringNext), ret, fail);
 

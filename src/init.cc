@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "nccl.h"
+#include <dlfcn.h>
 #include "channel.h"
 #include "nvmlwrap.h"
 #include "gdrwrap.h"
@@ -709,6 +710,46 @@ static int64_t progressCounterCalibrateGpuTimer(struct ncclComm* comm, cudaStrea
   return offsetNs;
 }
 
+// zc: registry of the per-communicator counter blocks, dumped by ncclZcProfDump (called by the benchmark via ctypes)
+#include <mutex>
+#include <vector>
+#include <unistd.h>
+struct ZcReg {
+  uint64_t* p;
+  int rank, nRanks;
+};
+static std::vector<ZcReg> zcRegs;
+static std::mutex zcMu;
+// tag empty/NULL: only reset the counters. Otherwise append one line per active channel to $ZC_PROF_FILE.<host>.<pid>.
+extern "C" __attribute__((visibility("default"))) int ncclZcProfDump(const char* tag) {
+  std::lock_guard<std::mutex> lock(zcMu);
+  static uint64_t buf[MAXCHANNELS * ZC_STAT_N];
+  const char* f = getenv("ZC_PROF_FILE");
+  FILE* fp = nullptr;
+  if (tag && tag[0] && f) {
+    char host[256] = {0}, path[2048];
+    gethostname(host, sizeof(host) - 1);
+    snprintf(path, sizeof(path), "%s.%s.%d", f, host, (int)getpid());
+    fp = fopen(path, "a");
+  }
+  int n = 0;
+  for (auto& r : zcRegs) {
+    if (cudaMemcpy(buf, r.p, sizeof(buf), cudaMemcpyDeviceToHost) != cudaSuccess) continue;
+    for (int ch = 0; ch < MAXCHANNELS; ch++) {
+      uint64_t* s = buf + ch * ZC_STAT_N;
+      if (s[5] == 0) continue;
+      n++;
+      if (!fp) continue;
+      fprintf(fp, "ZCPROF %s rank %d nranks %d ch %d", tag, r.rank, r.nRanks, ch);
+      for (int i = 0; i < ZC_STAT_N; i++) fprintf(fp, " %llu", (unsigned long long)s[i]);
+      fprintf(fp, "\n");
+    }
+    cudaMemset(r.p, 0, sizeof(buf));
+  }
+  if (fp) fclose(fp);
+  return n;
+}
+
 static ncclResult_t devCommSetup(ncclComm_t comm) {
   ncclResult_t ret = ncclSuccess;
   int nRanks = comm->nRanks;
@@ -744,6 +785,42 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   tmpCommAndChans.comm.p2pChunkSize = comm->p2pChunkSize;
   tmpCommAndChans.comm.p2pCrossClique = comm->p2pCrossClique;
   tmpCommAndChans.comm.channels = &devCommAndChans->channels[0];
+  {
+    const char* e;
+    tmpCommAndChans.comm.zcMode = (e = getenv("ZC_PROF")) ? (atoi(e) & 1) : 0;
+    // ZC_ZIP: 1 = pack fp32 SUM reductions, 2 = pack byte copies as bf16 pairs (broadcast), 3 = both
+    if ((e = getenv("ZC_ZIP"))) tmpCommAndChans.comm.zcMode |= (atoi(e) & 3) << 1;
+    tmpCommAndChans.comm.zcFake = (e = getenv("ZC_FAKE")) ? atoi(e) : 0;
+    tmpCommAndChans.comm.zcBurn = (e = getenv("ZC_BURN")) ? atoi(e) : 0;
+    tmpCommAndChans.comm.zcSkip = (e = getenv("ZC_SKIP")) ? atoi(e) : 0;
+#if !ZC_EXP
+    // production build: the device code has none of these (the counters stay zero)
+    tmpCommAndChans.comm.zcMode = tmpCommAndChans.comm.zcFake = 0;
+    tmpCommAndChans.comm.zcBurn = tmpCommAndChans.comm.zcSkip = 0;
+#endif
+    uint64_t* zs = nullptr;
+    NCCLCHECKGOTO(ncclCudaCallocAsync(&zs, MAXCHANNELS * ZC_STAT_N, deviceStream, comm->memManager), ret, fail);
+    tmpCommAndChans.comm.zcStats = zs;
+    uint32_t* zm = nullptr;
+    NCCLCHECKGOTO(ncclCudaCallocAsync(&zm, MAXCHANNELS * ZC_MB_N, deviceStream, comm->memManager), ret, fail);
+    tmpCommAndChans.comm.zcMb = zm;
+    {
+      const char* pipe = getenv("ZC_RDZ_PIPE");
+      tmpCommAndChans.comm.zcPipe = pipe ? (int)strtoul(pipe, nullptr, 0) : 0;  // bit 31: bfp
+      const char* win = getenv("ZC_WIN");
+      tmpCommAndChans.comm.zcWin = win ? atoi(win) : 0;
+      const char* segs = getenv("ZC_SEGS");
+      tmpCommAndChans.comm.zcSegs = segs ? atoi(segs) : 0;
+      comm->zcPipe = tmpCommAndChans.comm.zcPipe;
+      const char* e = getenv("ZC_RDZ_HLESS");
+      const int v = e ? atoi(e) : 0;
+      tmpCommAndChans.comm.zcMbLess = v < 0 ? 0 : (v > 8 ? 8 : v);
+    }
+    std::lock_guard<std::mutex> lock(zcMu);
+    zcRegs.push_back({zs, comm->rank, nRanks});
+    INFO(NCCL_INIT, "zc: mode %d fake %d burn %d", tmpCommAndChans.comm.zcMode, tmpCommAndChans.comm.zcFake,
+         tmpCommAndChans.comm.zcBurn);
+  }
 
   comm->workArgsBytes = std::min<size_t>(ncclParamWorkArgsBytes(), ncclMaxKernelArgsSize(comm->cudaArch));
 
@@ -3328,10 +3405,20 @@ exit:
 }
 
 NCCL_API(ncclResult_t, ncclCommDestroy, ncclComm_t comm);
+extern void* ncclZcHierLib;
+extern void* ncclZcCanopyLib;
 ncclResult_t ncclCommDestroy(ncclComm_t comm) {
   if (comm == NULL) {
     NCCL_NVTX3_FUNC_RANGE;
     return ncclSuccess;
+  }
+  if (ncclZcCanopyLib) {
+    // the context of the Canopy broadcast on this comm (its window and device comm), see collectives.cc
+    if (auto zf = (int (*)(ncclComm_t))dlsym(ncclZcCanopyLib, "zcCanopyCommFree")) zf(comm);
+  }
+  if (ncclZcHierLib) {
+    // the context of the two-level reduce on this comm (its window and device comm), see collectives.cc
+    if (auto zf = (int (*)(ncclComm_t))dlsym(ncclZcHierLib, "zcHierCommFree")) zf(comm);
   }
 
   int rank = comm->rank, nranks = comm->nRanks, cudaDev = comm->cudaDev;

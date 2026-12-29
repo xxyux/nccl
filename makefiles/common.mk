@@ -139,6 +139,22 @@ NVLDFLAGS   += ${GCOV_FLAGS:%=-Xcompiler %}
 # $(warning GCOV_FLAGS=${GCOV_FLAGS})
 ########## GCOV ##########
 
+# zc: ZC_EXP=1 builds the device code with the experiment knobs and per-slice counters (src/device/prims_simple.h)
+ifdef ZC_EXP
+NVCUFLAGS += -DZC_EXP=$(ZC_EXP)
+CXXFLAGS  += -DZC_EXP=$(ZC_EXP)
+endif
+# zc: threads per block and per ring channel of the Simple protocol (src/include/device.h). The registers of an SM
+# are shared by the threads of a block: ZC_MAXNT=768 needs ZC_RREG=80, ZC_MAXNT=1024 needs ZC_RREG=60.
+ifdef ZC_MAXNT
+NVCUFLAGS := $(subst -maxrregcount=96,-maxrregcount=$(ZC_RREG),$(NVCUFLAGS)) -DZC_MAXNT=$(ZC_MAXNT)
+CXXFLAGS  += -DZC_MAXNT=$(ZC_MAXNT)
+endif
+ifdef ZC_SNT
+NVCUFLAGS += -DZC_SNT=$(ZC_SNT)
+CXXFLAGS  += -DZC_SNT=$(ZC_SNT)
+endif
+
 ifeq ($(DEBUG), 0)
 NVCUFLAGS += -O3
 CXXFLAGS  += -O3 -g

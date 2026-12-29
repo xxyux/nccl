@@ -43,6 +43,11 @@ struct ncclShmemGroup {
   } devicePlugin;
   int32_t dstSizes[NCCL_MAX_ARITY + 1];
   uint64_t redOpArgs;
+  int zcNetRecv, zcNetSend; // zc: recv / send peer 0 is a network connection
+  int zcCount;              // zc: escapes of the slice being packed
+  int zcMaxExp;             // zc: largest exponent seen in the slice being packed
+  int zcBase;               // zc: codes 0..13 <-> exponents zcBase..zcBase+13 (from the previous slice)
+  ssize_t zcRecvBytes;      // zc: bytes received from the network for the current slice
 };
 
 struct ncclShmemData {
@@ -416,10 +421,73 @@ __device__ __forceinline__ void profiler(int action) {
   }
 }
 
+// zc rdz2: a kernel launched with more blocks than channels (ZC_MB_N in device.h). run: true in a helper block, when
+// its work is done (only the kernel of the fp32 reduce has helpers: reduce.h). zcKernelFinish: the main block of a
+// channel sends its helpers home and waits until they have gone.
+// ZC_CLUSTER (enqueue.cc): P = 2 or 3 blocks per channel in a cluster of P, the main block P * c and its helpers
+// P * c + 1 .. P * c + P - 1. zcClusterLaunch: P, 0 when not such a launch.
+__device__ __forceinline__ int zcClusterLaunch(uint64_t channelMask) {
+  uint32_t n;
+  asm("mov.u32 %0, %%cluster_nctarank;" : "=r"(n));
+  return n >= 2 && gridDim.x == n * (unsigned)__popcll(channelMask) ? (int)n : 0;
+}
+// Three blocks per channel in clusters of two (no cluster of three fits for every channel): blocks 2c and 2c + 1 are
+// the main block of channel c and its helper 1 (a cluster); block 2 * channels + c is its helper 2, a far helper: it
+// shares no shared memory with the main block (zpStreamRun).
+__device__ __forceinline__ bool zcFarLaunch(uint64_t channelMask) {
+  uint32_t n;
+  asm("mov.u32 %0, %%cluster_nctarank;" : "=r"(n));
+  return n == 2 && gridDim.x == 3u * (unsigned)__popcll(channelMask);
+}
+// The channel (its index among the channels of the mask) and the part of this block.
+__device__ __forceinline__ void zcBlockPart(uint64_t channelMask, int& bidx, int& part) {
+  const int nCh = __popcll(channelMask), b = (int)blockIdx.x;
+  const int cl = zcClusterLaunch(channelMask);
+  if (zcFarLaunch(channelMask)) {
+    bidx = b < 2 * nCh ? b / 2 : b - 2 * nCh;
+    part = b < 2 * nCh ? b % 2 : 2;
+  } else if (cl) {
+    bidx = b / cl; part = b % cl;
+  } else {
+    bidx = b % nCh; part = b / nCh;
+  }
+}
+template <typename SpecializedRunWorkBatch>
+struct ZcKernelHelper {
+  static __device__ __forceinline__ bool run(struct ncclDevKernelArgs const* args) { return false; }
+};
+__device__ __forceinline__ void zcKernelFinish() {
+  if (threadIdx.x == 0 && gridDim.x > (unsigned)__popcll(ncclShmem.args.channelMask)) {
+    uint32_t* mb = ncclShmem.comm.zcMb + ncclShmem.channelId * ZC_MB_N;
+    const int P = (int)gridDim.x / __popcll(ncclShmem.args.channelMask);
+    const uint32_t s = *(volatile uint32_t*)mb + 1;
+    mb[1] = ZC_MB_EXIT;
+    __threadfence();
+    *(volatile uint32_t*)mb = s;
+    // A helper starts from the last command it has finished, and a helper may start at any time (also after this
+    // point): the kernel ends with every helper, of this kernel or of a later one, at this command.
+    for (int p = 1; p < P; p++) {
+      int spins = 0;
+      while (*(volatile uint32_t*)(mb + ZC_MB_DONE(p)) != s) {
+        if (++spins == 10000) {
+          spins = 0;
+          if (*ncclShmem.comm.abortFlag) return;
+        }
+      }
+    }
+    for (int p = P; p < ZC_MB_MAXP; p++) *(volatile uint32_t*)(mb + ZC_MB_DONE(p)) = s;
+    __threadfence();
+  }
+}
+
 template <int SpecializedFnId, typename SpecializedRunWorkBatch>
 __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* args) {
+  if (ZcKernelHelper<SpecializedRunWorkBatch>::run(args)) return;
   int tid = threadIdx.x;
   int tn = blockDim.x;
+  int bid, zcPart;
+  zcBlockPart(args->channelMask, bid, zcPart);
+  if (gridDim.x == (unsigned)__popcll(args->channelMask)) bid = (int)blockIdx.x;
 
   // Copy kernel args to shmem and then only read those. Otherwise the compiler
   // will end up putting the args into thread local stack which is very wasteful.
@@ -433,7 +501,7 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
   // do better when we know all threads are querying the same bitmask.
   if (tid < MAXCHANNELS && (args->channelMask & (1ull << tid))) {
     int n = __popcll(args->channelMask & ((1ull << tid) - 1));
-    if (blockIdx.x == n) ncclShmem.channelId = tid;
+    if (bid == n) ncclShmem.channelId = tid;
   }
   __syncthreads(); // publish ncclShmem.{args, channelId}
   /* set abort flag to 0 */
@@ -472,7 +540,7 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
       // Coverity reports a possible thread divergence due to not all threads participating in the collective.
       // However, the code ensures that the participation is on a per-warp basis.
       // coverity[device_thread_diverged:FALSE]
-      loadWorkBatchToShmem(subtid, subtn, args, /*batchIx=*/blockIdx.x);
+      loadWorkBatchToShmem(subtid, subtn, args, /*batchIx=*/bid);
     }
     break;
   }
@@ -498,6 +566,7 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
   // Publish progress-counter completion for the last batch only after every thread has left the work body.
   if (ncclShmem.comm.progressCounters != nullptr) __syncthreads();
   profiler(FINI);
+  zcKernelFinish();
 }
 
 __global__ void ncclDevKernel_Generic(ncclDevKernelArgs4K NCCL_GRID_CONSTANT const args4K);

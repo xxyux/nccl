@@ -54,6 +54,16 @@ __device__ __forceinline__ void runAllGatherV() {
     size_t chunkBytes = (size_t)works[w].chunkSize;
     size_t delta = min(bytes, chunkBytes);
 
+    uint64_t* zprog = works[w].zcProg;
+    if (delta > 0 && zprog != nullptr && ringDepth == 0) {
+      // zc bzip: the packer runs ahead of us, wait until this chunk is packed
+      if (tid == 0) {
+        const volatile uint64_t* zp = zprog;
+        while (*zp < offset + delta) {
+        }
+      }
+      __syncthreads();
+    }
     if (delta > 0) {
       if (ringDepth == 0) {
         if (inPlace) {
@@ -71,6 +81,11 @@ __device__ __forceinline__ void runAllGatherV() {
     if (tid == 0) {
       works[w].bytes -= delta;
       works[w].bytes_done += delta;
+      if (zprog != nullptr && ringDepth != 0) {
+        // zc bzip: tell the unpacker how much of this part has arrived
+        __threadfence();
+        *(volatile uint64_t*)zprog = works[w].bytes_done;
+      }
     }
     __syncthreads();
 

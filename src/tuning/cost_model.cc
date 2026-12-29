@@ -115,6 +115,8 @@ fail:
 }
 
 NCCL_PARAM(Ll128C2c, "LL128_C2C", 1);
+// zc75: on by default (the protocols the wheel picks; ll128_test t-55244 / t-55240 exact); NCCL_ZC_LL128=0 = zc73
+NCCL_PARAM(ZcLl128, "ZC_LL128", 1);
 
 static int isLL128Enabled(int minCompCap, int maxCompCap, int interType, int intraType, int nRanks, int func, int algo,
                           int minDriverVersion) {
@@ -382,6 +384,12 @@ ncclResult_t ncclTuningCostModelInit(struct ncclComm* comm) {
         comm->tuningContext.enabled[i][f] = 1;
       }
     }
+#if NCCL_MAX_NTHREADS < NCCL_LL128_MAX_NTHREADS
+    // zc: this build's blocks (ZC_MAXNT threads) are smaller than LL128's default: never pick LL128, as NCCL_PROTO=^LL128,
+    // unless NCCL_ZC_LL128=1 (LL128 then runs with ZC_MAXNT threads a block, see tuning_general.cc)
+    if (proto == NCCL_PROTO_LL128 && ncclParamZcLl128() == 0)
+      for (int f = 0; f < NCCL_NUM_FUNCTIONS; f++) comm->tuningContext.enabled[i][f] = 0;
+#endif
   }
 
   if (comm->rank == 0 && (algoStr || protoStr || symKernelIdStr)) {

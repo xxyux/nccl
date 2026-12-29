@@ -54,12 +54,35 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     prims.recvReduceCopy(offset, dataOffset, nelem, /*postOp=*/true);
   }
 }
+// zc rdz for reduce-scatter: the same packed ring as reduce.h (fp32 SUM, zc_rdz.h / zc_rdz2.h), out of line so
+// the other instantiations stay untouched. The kernel runs one step per slice (ProtoSimple<1,1>): the host
+// writes t->chunkSteps = t->sliceSteps = 1 for a zc reduce-scatter task.
+template <typename T, typename RedOp, typename Proto>
+__device__ __noinline__ void runRingZcRdzSc(int tid, int nthreads, struct ncclDevWorkColl* work) {
+  runRing<T, RedOp, Proto>(tid, nthreads, work);
+}
+template <typename T, typename RedOp>
+__device__ __forceinline__ bool zcRunRdzSc(std::false_type, int tid, int nthreads, struct ncclDevWorkColl* work) {
+  return false;
+}
+template <typename T, typename RedOp>
+__device__ __forceinline__ bool zcRunRdzSc(std::true_type, int tid, int nthreads, struct ncclDevWorkColl* work) {
+  using ProtoZ = ProtoSimple<1, 1, COLL_UNROLL, 0, 0, 2>;
+  using ProtoZ2 = ProtoSimple<1, 1, COLL_UNROLL, 0, 0, 3>;
+  if ((work->zcBrz != 2 && work->zcBrz != 3) || (work->isOneRPN && work->netRegUsed)) return false;
+  if (work->zcBrz == 3) runRingZcRdzSc<T, RedOp, ProtoZ2>(tid, nthreads, work);
+  else runRingZcRdzSc<T, RedOp, ProtoZ>(tid, nthreads, work);
+  return true;
+}
 } // namespace
 
 template <typename T, typename RedOp>
 struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
     using Proto = ProtoSimple<REDUCESCATTER_CHUNKSTEPS / REDUCESCATTER_SLICESTEPS, REDUCESCATTER_SLICESTEPS>;
+    constexpr bool Zr = std::is_same<T, float>::value &&
+                        (std::is_same<RedOp, FuncSum<float>>::value || std::is_same<RedOp, FuncPreMulSum<float>>::value);
+    if (zcRunRdzSc<T, RedOp>(std::integral_constant<bool, Zr>(), tid, nthreads, work)) return;
     runRing<T, RedOp, Proto>(tid, nthreads, work);
   }
 };

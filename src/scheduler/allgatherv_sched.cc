@@ -135,6 +135,7 @@ ncclResult_t ncclScheduleBcastTasksToPlan(struct ncclComm* comm, struct ncclKern
           ncclIntruQueueEnqueue(&plan->workQueue, workNode);
           struct ncclDevWorkBcast* work = (struct ncclDevWorkBcast*)(workNode + 1);
           work->recvbuff = (char*)t->recvbuff + offset_lo;
+          work->zcProg = nullptr; // zc bzip only hooks the single-root broadcast
           work->bytes = offset_hi - offset_lo;
           work->ringDepth = ringDepth;
           work->chunkSize = chunkSize;

@@ -40,6 +40,11 @@ ncclResult_t ncclTaskPrepare(struct ncclComm* comm, ncclSimInfo_t* simInfo);
 
 ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* maxStackSize);
 ncclResult_t ncclEnqueueCheck(struct ncclInfo* info);
+// zc bzip: set around the enqueue of the packed broadcast (see collectives.cc)
+extern thread_local uint64_t* ncclZcBcastProg;
+extern thread_local uint64_t* ncclZcBcastLayout;
+// zc brz: set around the enqueue of a broadcast whose slices the ring kernel should pack
+extern thread_local int ncclZcBcastBrz;
 ncclResult_t ncclPlannerSetCapturingGraph(struct ncclComm* comm, struct ncclInfo* info);
 ncclResult_t ncclLaunchPrepare(struct ncclComm* comm);
 ncclResult_t ncclLaunchKernelBefore_NoUncapturedCuda(struct ncclComm* comm, struct ncclKernelPlan* plan);

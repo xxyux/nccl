@@ -22,8 +22,11 @@
  * to how that protocol operates with a consistent interface so that our
  * algorithm code can operate protocol parametrically.
  */
+// zc: ZcBrz_1 = 1 selects the primitives of the packed ring broadcast (zc_brz.h), 2 those of the packed ring reduce
+// of fp32 sums (zc_rdz.h), 3 those of its second format (zc_rdz2.h). It is a separate instantiation so
+// that every other user of the Simple protocol, the plain broadcast included, compiles to the original code.
 template <int SlicePerChunk_1, int StepPerSlice_1, int Unroll_1 = COLL_UNROLL, int MultimemSrcs_1 = 0,
-          int MultimemDsts_1 = 0>
+          int MultimemDsts_1 = 0, int ZcBrz_1 = 0>
 struct ProtoSimple {
   static constexpr int Id = NCCL_PROTO_SIMPLE;
   static constexpr int SlicePerChunk = SlicePerChunk_1;
@@ -31,6 +34,7 @@ struct ProtoSimple {
   static constexpr int Unroll = Unroll_1;
   static constexpr int MultimemSrcs = MultimemSrcs_1;
   static constexpr int MultimemDsts = MultimemDsts_1;
+  static constexpr int ZcBrz = ZcBrz_1;
 
   // Data bytes (no flags etc) in one step of the fifo queue.
   __device__ static int calcBytePerStep() {
@@ -163,6 +167,9 @@ __device__ inline int checkAbort(int& abortCache, const int abortValue, int& spi
   return abort;
 }
 
+#include "zc_brz.h"
+#include "zc_rdz.h"
+#include "zc_rdz2.h"
 #include "prims_simple.h"
 #include "prims_ll.h"
 #include "prims_ll128.h"

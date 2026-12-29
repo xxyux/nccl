@@ -8,6 +8,13 @@
 #ifndef NCCL_DEVICE_H_
 #define NCCL_DEVICE_H_
 
+// zc: 0 = production build: only the packed ring broadcast (ZC_BRZ) is compiled in, every other path is the
+// original code. 1 (make ... ZC_EXP=1) = also the experiment knobs (ZC_PROF counters, ZC_FAKE / ZC_BURN / ZC_SKIP,
+// ZC_ZIP, ZC_BZIP); that build is slower than the stock library on the plain paths (doc 12).
+#ifndef ZC_EXP
+#define ZC_EXP 0
+#endif
+
 #include "nccl.h"
 #include "nccl_device/core.h"
 #include "nccl_tuner.h"
@@ -93,9 +100,18 @@ union ncclLLFifoLine {
 #define MAXCHANNELS 64
 #define NCCL_MAX_CGA_CLUSTER_SIZE 8
 #define NCCL_MAX_LOCAL_RANKS 144
-#define NCCL_MAX_NTHREADS 640
+// zc: ZC_MAXNT = threads of a block (the makefile sets -maxrregcount to match: ZC_RREG), ZC_SNT = worker threads of
+// a channel of the Simple protocol on a ring (one more warp is added for the synchronisation).
+#ifndef ZC_MAXNT
+#define ZC_MAXNT 640
+#endif
+#ifndef ZC_SNT
+#define ZC_SNT 512
+#endif
+static_assert(ZC_SNT % 32 == 0 && ZC_SNT + 32 <= ZC_MAXNT && ZC_MAXNT <= 1024, "ZC_SNT / ZC_MAXNT");
+#define NCCL_MAX_NTHREADS ZC_MAXNT
 #define NCCL_MIN_NTHREADS (4 * WARP_SIZE)
-#define NCCL_SIMPLE_MAX_NTHREADS 512
+#define NCCL_SIMPLE_MAX_NTHREADS ZC_SNT
 #define NCCL_SIMPLE_EXTRA_GROUP_IF_NTHREADS_GE (3 * WARP_SIZE)
 #define NCCL_LL_MAX_NTHREADS 512
 #define NCCL_LL_LINES_PER_THREAD 8
@@ -124,6 +140,7 @@ static_assert(NCCL_LL_CLEAN_MASK % NCCL_STEPS == 0, "Invalid NCCL_LL_CLEAN_MASK 
 #define NCCL_P2P_READ 0x02
 #define NCCL_DIRECT_NIC 0x04
 #define NCCL_NVLS_MIN_POLL 0x80
+#define NCCL_ZC_NET 0x40 // zc: connection goes through the network transport
 
 // Number of named barriers supported by CUDA
 #define NCCL_MAX_GROUPS 16
@@ -292,6 +309,7 @@ struct alignas(16) ncclDevWorkColl {
   uint32_t redOpArgIsPtr:1, regUsed:1, netRegUsed:1, oneNode:1, direct:2, isOneRPN:1;
   uint32_t profilerEnabled:1;
   uint32_t root;
+  uint8_t zcBrz;     // zc brz: ring broadcast packs its slices (same on every rank)
   void* recvbuff;
   void* sendbuff;
   uintptr_t sendbuffOffset;
@@ -313,6 +331,7 @@ struct alignas(16) ncclDevWorkColl {
     } collnet;
   };
   uint64_t redOpArg;
+  uint64_t* zcProg;  // zc bzip (broadcast only): progress words, one per channel of this work. nullptr = off.
 };
 
 struct alignas(16) ncclDevWorkBcast {
@@ -322,6 +341,8 @@ struct alignas(16) ncclDevWorkBcast {
   void* recvbuff;
   size_t bytes;
   size_t bytes_done;
+  uint64_t* zcProg; // zc bzip: progress word of this part (source: bytes packed so far, wait for it;
+                    // receiver: bytes received so far, publish it). nullptr = off.
   // Compiler will add any necessary padding at the end to ensure 16-byte size granularity.
 };
 
@@ -473,6 +494,36 @@ struct ncclProgressCountersBlock {
   uint64_t collOpActive[MAXCHANNELS];
 };
 
+// zc counters per channel (experiment build, ZC_PROF; prims_simple.h genericOp has 0 .. 15). With helper blocks:
+// 11 ns the main block waited for its helpers after its own workers | 19 ns of the main block's own part of a slice |
+// 16 ns the helpers worked | 17 ns from the post of a command to the helper seeing it | 18 commands the helpers took
+// Stripe: 20 P, 21 nt, 22 main CTA ns, 23 W, 24 rx-tail ns, 25 tx-head ns, 26 token ns (within 4).
+#define ZC_TRACE 31
+#define ZC_TRACE_N 160
+// then per kernel k < 8 (of the counter 11): its begin (globaltimer), the publish of its last slice from the begin
+#define ZC_KERN (ZC_TRACE+1+3*ZC_TRACE_N)
+#define ZC_STAT_N (ZC_KERN+16)
+
+// zc rdz2, ZC_RDZ_BLOCKS = P > 1: the kernel of a packed reduce is launched with P blocks per channel. Block
+// b < the number of channels is the channel's own block (the main block: the only one that talks to the peers),
+// the P - 1 blocks after them with the same b % channels are its helpers: for every packed slice the main block
+// posts a command, and the P blocks work on the slice as one pool of P * nworkers workers (zc_rdz2.h).
+// The words of a channel (device memory of this rank, zero at start):
+//   [0]      the number of the last command; written last
+//   [1..4]   the command: op (bit 0 In, bit 1 Out, bit 2 Al of zr2Slice; ZC_MB_EXIT: the kernel ends), U, slot,
+//            workers of the main block | workers of a helper << 16
+//   [6..11]  u64 in, src, out
+//   [32]     the counter of the variable parts of the slice
+//   [64 + 16 * p]  the last command helper p has finished
+//   [256 ..]  ZC_MB_FAR: a far helper (zc_pipe.h zpStreamRun)
+#define ZC_MB_N 384
+#define ZC_MB_FAR 256
+#define ZC_MB_T0 12  // u64: when the command was posted (experiment build, ZC_PROF)
+#define ZC_MB_MAXP 8
+#define ZC_MB_CNT 32
+#define ZC_MB_DONE(p) (64 + 16 * (p))
+#define ZC_MB_EXIT 0x80
+
 struct ncclKernelComm {
   int rank;
   int nRanks;
@@ -498,6 +549,20 @@ struct ncclKernelComm {
 
   // GPU-resident progress-counter block; null when GPU progress counters are disabled.
   struct ncclProgressCountersBlock* progressCounters;
+
+  // zc: experiment knobs (env ZC_PROF / ZC_FAKE / ZC_BURN) and per-channel counters (16 x u64 per channel)
+  int zcMode;
+  int zcFake;
+  int zcBurn;
+  int zcSkip;
+  uint64_t* zcStats;
+  // zc rdz2 with several blocks per channel (ZC_RDZ_BLOCKS): what the blocks of a channel share, ZC_MB_N words
+  // per channel (ZC_MB_*)
+  uint32_t* zcMb;
+  int zcPipe; // ZC_RDZ_PIPE: striped rdz2 (bit 8: collect service and retirement counters)
+  int zcWin;  // ZC_WIN: in stream mode, the most slots a rank may fill ahead on an NVLink hop (0: NCCL_STEPS)
+  int zcSegs; // ZC_SEGS: in stream mode, the parts a raw slice is published in over an NVLink hop (0, 1: whole)
+  int zcMbLess;  // ZC_RDZ_HLESS: warps a helper block has fewer than the main block (the helper starts later)
 };
 
 struct alignas(16) ncclKernelCommAndChannels {

@@ -331,6 +331,77 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
 
 NCCL_PARAM(GraphRegister, "GRAPH_REGISTER", 1);
 
+// zc rdz2: the blocks per channel of a packed reduce asked for `want` blocks: every block on an SM of its own (the main
+// blocks wait for their helpers). ZC_CLUSTER: the blocks of a channel form a cluster (the helpers work on the slices of
+// the main block through its shared memory, zpStreamRun); three only if every channel's cluster can be resident at
+// once, else three in clusters of two (*far: the third block of a channel is a far helper, common.h zcFarLaunch) if
+// those all fit, else two.
+static int zcChannelBlocks(struct ncclComm* comm, void* fn, int nChannels, int threads, int want, bool* far = nullptr) {
+  if (far) *far = false;
+  static int zcSms[64];
+  const int dev = comm->cudaDev;
+  int sms = 0;
+  if (dev >= 0 && dev < 64) {
+    if (zcSms[dev] == 0) {
+      int v = 0;
+      if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) zcSms[dev] = v;
+    }
+    sms = zcSms[dev];
+  }
+  int P = std::min(want, ZC_MB_MAXP);
+  while (P > 1 && nChannels * P > sms) P--;
+  static const int zcCluster = getenv("ZC_CLUSTER") ? atoi(getenv("ZC_CLUSTER")) : 0;
+  // four or more: clusters of P if every channel's cluster can be resident at once, else fewer
+  if (zcCluster && P >= 4) {
+    static int zcFitP[64][ZC_MB_MAXP + 1];
+    int smemP = ncclShmemDynamicSize(comm->cudaArch);
+    if (comm->zcPipe & (1u << 31)) smemP = std::max(smemP, 16 * 11504);
+    for (; P >= 4; P--) {
+      if (dev < 0 || dev >= 64) { P = 3; break; }
+      if (zcFitP[dev][P] == 0) {
+        cudaLaunchConfig_t c = {};
+        cudaLaunchAttribute a[1];
+        a[0].id = cudaLaunchAttributeClusterDimension;
+        a[0].val.clusterDim.x = P; a[0].val.clusterDim.y = 1; a[0].val.clusterDim.z = 1;
+        c.gridDim = dim3(P * nChannels); c.blockDim = dim3(threads); c.dynamicSmemBytes = smemP;
+        c.attrs = a; c.numAttrs = 1;
+        int nc = 0;
+        if (cudaOccupancyMaxActiveClusters(&nc, fn, &c) != cudaSuccess) { (void)cudaGetLastError(); nc = 0; }
+        zcFitP[dev][P] = nc >= nChannels ? 1 : -1;
+        INFO(NCCL_INIT, "zc cluster %d: %d clusters resident, %d channels", P, nc, nChannels);
+      }
+      if (zcFitP[dev][P] > 0) break;
+    }
+  }
+  if (zcCluster && P == 3) {
+    // per device: 1 clusters of three, 2 three blocks in clusters of two, -1 neither
+    static int zcFit3[64];
+    if (dev >= 0 && dev < 64 && zcFit3[dev] == 0) {
+      int smem3 = ncclShmemDynamicSize(comm->cudaArch);
+      if (comm->zcPipe & (1u << 31)) smem3 = std::max(smem3, 16 * 11504);
+      auto fits = [&](int cs) {
+        cudaLaunchConfig_t c = {};
+        cudaLaunchAttribute a[1];
+        a[0].id = cudaLaunchAttributeClusterDimension;
+        a[0].val.clusterDim.x = cs; a[0].val.clusterDim.y = 1; a[0].val.clusterDim.z = 1;
+        c.gridDim = dim3(3 * nChannels); c.blockDim = dim3(threads); c.dynamicSmemBytes = smem3;
+        c.attrs = a; c.numAttrs = 1;
+        int nc = 0;
+        if (cudaOccupancyMaxActiveClusters(&nc, fn, &c) != cudaSuccess) { (void)cudaGetLastError(); nc = 0; }
+        return nc;
+      };
+      const int n3 = fits(3), n2 = nChannels % 2 ? 0 : fits(2);
+      zcFit3[dev] = n3 >= nChannels ? 1 : n2 >= 3 * nChannels / 2 ? 2 : -1;
+      INFO(NCCL_INIT, "zc cluster 3: %d clusters of three, %d of two resident, %d channels", n3, n2, nChannels);
+    }
+    if (dev < 0 || dev >= 64 || zcFit3[dev] < 0) P = 2;
+    // the far helper places its variable parts from the top of the slot: bfp only
+    else if (zcFit3[dev] == 2 && !(comm->zcPipe & (1u << 31))) P = 2;
+    else if (zcFit3[dev] == 2 && far) *far = true;
+  }
+  return P;
+}
+
 static ncclResult_t calcCollChunking(struct ncclComm* comm, struct ncclTaskColl* task, int nChannels, size_t nBytes,
                                      /*outputs*/ uint32_t* outChunkSize, uint32_t* outDirectFlags,
                                      struct ncclProxyOp* proxyOp);
@@ -364,7 +435,35 @@ ncclResult_t ncclTasksRegAndEnqueue(struct ncclComm* comm) {
       workNode = ncclIntruQueueDequeue(&planner->tmpCollWorkQueue);
       goto next;
     }
-    ncclRegisterCollBuffers(comm, task, regBufSend, regBufRecv, &planner->collCleanupQueue, &regNeedConnect);
+    // zc brz / rdz: the Simple ring broadcast (1) and the Simple ring reduce of fp32 sums (2, 3) pack inside
+    // the Simple slices (zc_brz.h / zc_rdz*.h), and the LL128 ring broadcast (4 = raw-only, 5 = packed,
+    // 6 = debug; zc_brz_ll128.h) packs directly in the LL128 wire slices through prims_ll128.h (zcChunk).
+    // Rule: zcBrz 4/5/6 is only valid on the LL128 ring broadcast (the user selects LL128, e.g. NCCL_PROTO=LL128;
+    // zcBrz >= 4 is never forced to Simple). 1/2/3 keep the Simple zc85 behavior unchanged.
+    // The slot needs room for the slice header (Simple: >= 16384 B) or for the LL128 wire + blob regions
+    // (>= 32768 B; a slot of 3968 bytes per grain + 2560 holds 2048 + 1920 per grain, 32768 leaves 7 grains).
+    if (task->zcBrz) {
+      const bool brzSimple = task->zcBrz == 1 && task->func == ncclFuncBroadcast &&
+                             task->protocol == NCCL_PROTO_SIMPLE &&
+                             comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS >= 16384;
+      const bool brzLL128 = task->zcBrz >= 4 && task->zcBrz <= 6 && task->func == ncclFuncBroadcast &&
+                            task->protocol == NCCL_PROTO_LL128 &&
+                            comm->buffSizes[NCCL_PROTO_LL128] / NCCL_STEPS >= 32768;
+      const bool rdzSimple = (task->zcBrz == 2 || task->zcBrz == 3) &&
+                             (task->func == ncclFuncReduce || task->func == ncclFuncReduceScatter) &&
+                             task->datatype == ncclFloat32 &&
+                             (task->opDev.op == ncclDevSum || task->opDev.op == ncclDevPreMulSum) &&
+                             task->protocol == NCCL_PROTO_SIMPLE &&
+                             comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS >= 16384;
+      if (!((brzSimple || brzLL128 || rdzSimple) && task->algorithm == NCCL_ALGO_RING)) task->zcBrz = 0;
+    }
+    if (task->zcBrz) {
+      // the packed slices go through the transport buffers: no registered user buffers
+      task->regBufType = NCCL_REGULAR_BUFFER;
+    } else {
+      ncclRegisterCollBuffers(comm, task, regBufSend, regBufRecv, &planner->collCleanupQueue, &regNeedConnect);
+    }
+    devWork.zcBrz = task->zcBrz;
 
     devWork.sendbuff = (void*)task->sendbuff;
     devWork.recvbuff = (void*)task->recvbuff;
@@ -418,6 +517,56 @@ ncclResult_t ncclValidateCollConfigLaunchCompletionEvents(struct ncclComm* comm)
   return ncclSuccess;
 }
 
+// zc80: the packed kernels for brz (broadcast) and rdz (fp32 Sum reduce) exist only on the Simple
+// ring path. Force that selection so the planner never picks LL/LL128/NVLS/PAT/Tree (in which case
+// ncclTasksRegAndEnqueue() would silently drop the compression). Channel/thread sizing mirrors
+// ncclTuningGetChannels() for Ring/Simple.
+static void ncclZcForceRingSimple(struct ncclComm* comm, struct ncclTaskColl* agg) {
+  agg->algorithm = NCCL_ALGO_RING;
+  agg->protocol = NCCL_PROTO_SIMPLE;
+  size_t elementSize = ncclTypeSize(agg->datatype);
+  size_t nBytes = elementSize * ncclFuncMaxSendRecvCount(agg->func, comm->nRanks, agg->count);
+  int nc = comm->nChannels;
+  int nt = comm->tuningContext.maxThreads[NCCL_ALGO_RING][NCCL_PROTO_SIMPLE];
+  ssize_t threadThreshold = comm->tuningContext.threadThresholds[NCCL_ALGO_RING][NCCL_PROTO_SIMPLE];
+  while (nBytes < (size_t)nc * (size_t)nt * (size_t)threadThreshold) {
+    if (nc >= 2) nc--;
+    else break;
+  }
+  while (nBytes < (size_t)nc * (size_t)nt * (size_t)threadThreshold) {
+    if (nt % 128 == 0) nt /= 2;
+    else break;
+  }
+  nt += WARP_SIZE; // extra warp for sync
+  nt = nt / WARP_SIZE < 3 ? 3 * WARP_SIZE : nt;
+  agg->nMaxChannels = nc;
+  agg->nWarps = nt / WARP_SIZE;
+}
+
+// zc92: LL128 packed broadcast (zc_brz_ll128.h) must run on the LL128 ring. Force that selection so the planner
+// never picks another protocol (which would silently drop zcBrz). Sizing mirrors ncclTuningGetChannels() for
+// Ring/LL128 (no extra sync warp for LL128).
+static void ncclZcForceRingLL128(struct ncclComm* comm, struct ncclTaskColl* agg) {
+  agg->algorithm = NCCL_ALGO_RING;
+  agg->protocol = NCCL_PROTO_LL128;
+  size_t elementSize = ncclTypeSize(agg->datatype);
+  size_t nBytes = elementSize * ncclFuncMaxSendRecvCount(agg->func, comm->nRanks, agg->count);
+  int nc = comm->nChannels;
+  int nt = comm->tuningContext.maxThreads[NCCL_ALGO_RING][NCCL_PROTO_LL128];
+  ssize_t threadThreshold = comm->tuningContext.threadThresholds[NCCL_ALGO_RING][NCCL_PROTO_LL128];
+  while (nBytes < (size_t)nc * (size_t)nt * (size_t)threadThreshold) {
+    if (nc >= 2) nc--;
+    else break;
+  }
+  while (nBytes < (size_t)nc * (size_t)nt * (size_t)threadThreshold) {
+    if (nt % 128 == 0) nt /= 2;
+    else break;
+  }
+  nt = nt / WARP_SIZE < 3 ? 3 * WARP_SIZE : nt;
+  agg->nMaxChannels = nc;
+  agg->nWarps = nt / WARP_SIZE;
+}
+
 // Called once per ncclGroup to organize the user submitted tasks in
 // comm->planner so that they can be peeled off into plans.
 ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool* needConnect, ncclSimInfo_t* simInfo) {
@@ -441,6 +590,9 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
       t->datatype = bcastTask->datatype;
       // Carry the profiler tag onto the converted coll task so its coll event reports it.
       t->profilerTag = bcastTask->profilerTag;
+      t->zcProg = bcastTask->zcProg;
+      t->zcLayout = bcastTask->zcLayout;
+      t->zcBrz = bcastTask->zcBrz;
       t->trafficBytes = t->count * ncclFuncTrafficPerByte(t->func, comm->nRanks);
       t->chunkSteps = BROADCAST_CHUNKSTEPS;
       t->sliceSteps = BROADCAST_SLICESTEPS;
@@ -512,6 +664,17 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
       }
 
       NCCLCHECK(ncclGetAlgoInfo(comm, &agg, collNetSupport, nvlsTransportEnabled, nTasksPerChannel, simInfo));
+      // Force RING+SIMPLE only for the Simple-packed paths (zcBrz 1 broadcast, 2/3 reduce). A zcBrz 4/5/6
+      // broadcast is the LL128 packed path (zc_brz_ll128.h) and must keep the planner's protocol (LL128).
+      if ((aggBeg->zcBrz == 1 && agg.func == ncclFuncBroadcast) ||
+          ((aggBeg->zcBrz == 2 || aggBeg->zcBrz == 3) &&
+           (agg.func == ncclFuncReduce || agg.func == ncclFuncReduceScatter) &&
+           agg.datatype == ncclFloat32 && (agg.opDev.op == ncclDevSum || agg.opDev.op == ncclDevPreMulSum))) {
+        ncclZcForceRingSimple(comm, &agg);
+      } else if (aggBeg->zcBrz >= 4 && aggBeg->zcBrz <= 6 && agg.func == ncclFuncBroadcast &&
+                 (comm->nNodes > 1 || comm->contiguousRanksPerHost != comm->nRanks)) {
+        ncclZcForceRingLL128(comm, &agg);
+      }
       agg.devFuncId = ncclDevFuncId(agg.func, agg.opDev.op, agg.datatype, agg.algorithm, agg.protocol);
 
       int isCollnet = 0, isNvls = 0;
@@ -800,6 +963,16 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
       devWork->cbd.countLo = countLo;
       devWork->cbd.countMid = countMid;
       devWork->cbd.countHi = countHi;
+      devWork->zcProg = nullptr;
+      if (task->zcLayout != nullptr && task->func == ncclFuncBroadcast && task->algorithm == NCCL_ALGO_RING &&
+          task->protocol == NCCL_PROTO_SIMPLE && workNode->workType == ncclDevWorkTypeColl) {
+        // zc bzip: turn the kernel hooks on and tell the caller how the bytes are split over the channels
+        devWork->zcProg = task->zcProg;
+        task->zcLayout[0] = nChannels;
+        task->zcLayout[1] = countLo;
+        task->zcLayout[2] = countMid;
+        task->zcLayout[3] = countHi;
+      }
 
       // calcCollChunking() uses global bytes instead of traffic which differs
       // in that allreduce isn't multiplied by 2.
@@ -904,6 +1077,12 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
     if (!plan->kernelSpecialized) {
       plan->kernelFn = ncclDevKernelForFunc[task->devFuncId];
       plan->kernelSpecialized = ncclDevKernelForFuncIsSpecialized[task->devFuncId];
+    }
+    if (devWork->zcBrz == 3 && task->func == ncclFuncReduce) {
+      // zc rdz2: helper blocks (see ZC_MB_N in device.h)
+      static const int zcRdzBlocks = getenv("ZC_RDZ_BLOCKS") ? atoi(getenv("ZC_RDZ_BLOCKS")) : 1;
+      plan->zcBlocks = zcRdzBlocks;
+      plan->zcBlocksFn = ncclDevKernelForFunc[task->devFuncId];
     }
     // Profiler
     plan->groupApiEventHandle = task->groupApiEventHandle;
@@ -1715,6 +1894,8 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       plan->comm = comm;
       plan->reclaimer.fn = reclaimPlan;
       plan->persistent = persistent;
+      plan->zcBlocks = 0;
+      plan->zcBlocksFn = nullptr;
       // finishPlan() promotes ncclDevWorkStorageType[Fifo|Persistent]->Args if the work can fit.
       plan->workStorageType = persistent ? ncclDevWorkStorageTypePersistent : ncclDevWorkStorageTypeFifo;
       plan->cgaClusterSize = comm->config.cgaClusterSize;
@@ -1890,7 +2071,18 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   void* sym = plan->kernelFn;
   dim3 grid = {(unsigned)nChannels, 1, 1};
   dim3 block = {(unsigned)plan->threadPerBlock, 1, 1};
+  bool zcPair = false, zcFar = false;
+  if (plan->zcBlocks > 1 && plan->kernelFn == plan->zcBlocksFn && !plan->isSymColl) {
+    int P = zcChannelBlocks(comm, plan->kernelFn, nChannels, plan->threadPerBlock, plan->zcBlocks, &zcFar);
+    grid.x = (unsigned)(nChannels * P);
+    static const int zcCluster = getenv("ZC_CLUSTER") ? atoi(getenv("ZC_CLUSTER")) : 0;
+    zcPair = zcCluster && P >= 2;
+  }
   int smem = plan->isSymColl ? plan->kernelDynSmem : ncclShmemDynamicSize(comm->cudaArch);
+  // ZC_RDZ_PIPE bit 31 (bfp, zc_bfp.h): 16 warps x ZF_WARP_SMEM (11504) bytes over the warp scratch, only for a zc
+  // plan (the L1 left to other kernels stays as it was)
+  if (!plan->isSymColl && (comm->zcPipe & (1u << 31)) && plan->zcBlocksFn && plan->kernelFn == plan->zcBlocksFn)
+    smem = std::max(smem, 16 * 11504);
   cudaStream_t launchStream = planner->streams->stream;
   bool userKernelEvent = plan->launchCompletionEvent != nullptr;
   bool userKernelEventArmed = false;
@@ -1912,6 +2104,7 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
 #if CUDART_VERSION >= 11080
     int compCap = comm->compCap;
     unsigned int clusterSize = (compCap >= 90) ? plan->cgaClusterSize : 0;
+    if (zcPair && compCap >= 90) clusterSize = zcFar ? 2 : grid.x / nChannels;
 
     CUlaunchConfig launchConfig = {0};
     CUlaunchAttribute launchAttrs[6] = {};
@@ -2373,6 +2566,38 @@ static ncclResult_t calcCollChunking(struct ncclComm* comm, struct ncclTaskColl*
 
   // Compute nSteps for proxies
   chunkSize = chunkSize / grainSize * grainSize; // align chunkSize to multiple grainSize
+  if (info->zcBrz == 1 && info->func == ncclFuncBroadcast && info->algorithm == NCCL_ALGO_RING &&
+      info->protocol == NCCL_PROTO_SIMPLE) {
+    // zc brz: a slot holds a 512-byte header (ZB_HDR, zc_brz.h) + the slice; whole 4 KiB hunks pack best
+    int zmax = (stepSize - 512) / 4096 * 4096;
+    if (chunkSize > zmax) chunkSize = zmax;
+  }
+  if (info->zcBrz >= 4 && info->zcBrz <= 6 && info->func == ncclFuncBroadcast && info->algorithm == NCCL_ALGO_RING &&
+      info->protocol == NCCL_PROTO_LL128) {
+    // zc brz over LL128 (prims_ll128.h, zc_brz_ll128.h): the chunk is packed directly in the wire slices of the
+    // step slot; the raw fallback holds Z3_RAW (1920) bytes per 2048-byte slice, and the slot has
+    // slices = stepSize / 2048
+    int slices = stepSize / (WARP_SIZE * NCCL_LL128_SHMEM_ELEMS_PER_THREAD * 8);
+    int zmax = slices * 1920 / grainSize * grainSize;
+    if (chunkSize > zmax) chunkSize = zmax;
+  }
+  if ((info->zcBrz == 2 || info->zcBrz == 3) &&
+      (info->func == ncclFuncReduce || info->func == ncclFuncReduceScatter) && info->algorithm == NCCL_ALGO_RING &&
+      info->protocol == NCCL_PROTO_SIMPLE) {
+    // zc rdz: the same header; whole 8 KiB hunks (zc_rdz.h)
+    int zmax = (stepSize - 512) / 8192 * 8192;
+    // bfp (zc_bfp.h): the hunks of a slice go round the worker warps of the channel and the slice is published with
+    // its last warp, so a whole number of hunks per warp (reduce only: reduce-scatter has no helper blocks)
+    if (info->zcBrz == 3 && info->func == ncclFuncReduce && (comm->zcPipe & (1u << 31))) {
+      static const int zcRdzBlocks = getenv("ZC_RDZ_BLOCKS") ? atoi(getenv("ZC_RDZ_BLOCKS")) : 1;
+      const int P = zcChannelBlocks(comm, ncclDevKernelForFunc[info->devFuncId], info->nChannels, info->nWarps * WARP_SIZE,
+                                    zcRdzBlocks);
+      // ZC_RDZ_PIPE bit 29 (in a cluster): two conductor warps
+      const int W = P * info->nWarps - (P > 1 && (comm->zcPipe & (1u << 29)) ? 2 : 1), H = zmax / 8192;
+      if (W > 0 && H >= W) zmax = H / W * W * 8192;
+    }
+    if (chunkSize > zmax) chunkSize = zmax;
+  }
   switch (pattern) {
   case ncclPatternTreeUp:
   case ncclPatternTreeDown:
@@ -2416,6 +2641,11 @@ static ncclResult_t calcCollChunking(struct ncclComm* comm, struct ncclTaskColl*
   int nLoops = (int)DIVUP(nBytes, loopSize);
   memset(proxyOp, 0, sizeof(*proxyOp));
   proxyOp->nsteps = nstepsPerLoop * nLoops * chunkSteps;
+  // zpRamp (zc_pipe.h): the device splits the first and the last chunk of a channel into four slices each.
+  if (info->zcBrz == 3 && info->func == ncclFuncReduce && info->algorithm == NCCL_ALGO_RING &&
+      info->protocol == NCCL_PROTO_SIMPLE && (comm->zcPipe & (1 << 28)) && nChannels == 1 &&
+      nBytes > 2 * (size_t)chunkSize && chunkSize >= 8 * 4096)
+    proxyOp->nsteps += 6;
   proxyOp->sliceSteps = sliceSteps;
   proxyOp->chunkSteps = chunkSteps;
   proxyOp->chunkSize = chunkSize;
@@ -2485,6 +2715,20 @@ static ncclResult_t calcCollChunking(struct ncclComm* comm, struct ncclTaskColl*
     proxyOp->reg = 0;
   }
 
+  {
+    // diag (ZC_BRZ=4/5/6 LL128 brz, ZC_DBG=1): one host line per LL128 broadcast plan
+    static int zcDbgInit = 0, zcDbg = 0;
+    if (!zcDbgInit) { zcDbgInit = 1; zcDbg = getenv("ZC_DBG") ? atoi(getenv("ZC_DBG")) : 0; }
+    if (zcDbg && info->func == ncclFuncBroadcast && info->protocol == NCCL_PROTO_LL128) {
+      fprintf(stderr,
+              "[ZC_DBG host] rank %d nBytes %zu algo %d proto %d nChannels %d nWarps %d chunkSize %d stepSize %d "
+              "chunkSteps %d sliceSteps %d buff %d zcBrz %d grain %zu nRanks %d\n",
+              comm->rank, nBytes, (int)info->algorithm, (int)info->protocol, nChannels, info->nWarps, chunkSize,
+              stepSize, chunkSteps, sliceSteps, comm->buffSizes[info->protocol], (int)info->zcBrz, grainSize,
+              comm->nRanks);
+      fflush(stderr);
+    }
+  }
   if (pattern == ncclPatternCollnetDirect || pattern == ncclPatternNvls) {
     proxyOp->specifics.collnetDirect.nNodes = comm->nNodes;
     proxyOp->specifics.collnetDirect.node = comm->node;
@@ -2754,6 +2998,10 @@ static bool collConfigIsProfilerTagOnly(const ncclCollConfig_t* config, int comm
   return true;
 }
 
+thread_local uint64_t* ncclZcBcastProg = nullptr;
+thread_local uint64_t* ncclZcBcastLayout = nullptr;
+thread_local int ncclZcBcastBrz = 0;
+
 static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info, struct ncclDevRedOpFull opDev) {
   struct ncclKernelPlanner* planner = &comm->planner;
 
@@ -2771,7 +3019,9 @@ static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info,
   // that sets only the observational profiler tag is schedule-neutral, so admit it too and carry the
   // profiler tag through; a config with any resource/algorithm/CTA override still falls to the
   // regular path.
-  if (info->coll == ncclFuncBroadcast && ncclParamAllgathervEnable() && !comm->ccEnable &&
+  // zc80: compressed broadcasts (ZC_BRZ) stay on the regular coll path. The AllGatherV scheduler
+  // does not carry zcBrz / zcProg and would pick its own protocol, dropping the compression.
+  if (info->coll == ncclFuncBroadcast && ncclParamAllgathervEnable() && !comm->ccEnable && ncclZcBcastBrz == 0 &&
       (info->collConfig.size == 0 /* no user config passed */ ||
        collConfigIsProfilerTagOnly(&info->collConfig, comm->config.CTAPolicy))) {
     // Must be in thread local group before tasks can be alloc'd in `comm->memScoped`.
@@ -2783,6 +3033,9 @@ static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info,
     t->count = info->count * ncclTypeSize(info->datatype);
     t->datatype = ncclInt8;
     t->root = info->root;
+    t->zcProg = ncclZcBcastProg;
+    t->zcLayout = ncclZcBcastLayout;
+    t->zcBrz = (uint8_t)ncclZcBcastBrz;
     // 0 for a plain broadcast; the user value for a profiler-tag-only ncclBroadcastConfig.
     t->profilerTag = info->collConfig.userProfilerTag;
 
@@ -2838,6 +3091,23 @@ static ncclResult_t collTaskAppend(struct ncclComm* comm, struct ncclInfo* info,
     t->CTAPolicy = info->collConfig.CTAPolicy;
     t->forceAlgSelection = info->collConfig.forceAlgSelection;
     t->profilerTag = info->collConfig.userProfilerTag;
+    t->zcProg = nullptr;
+    t->zcLayout = nullptr;
+    t->zcBrz = 0;
+    if (info->coll == ncclFuncBroadcast) {
+      t->zcProg = ncclZcBcastProg;
+      t->zcLayout = ncclZcBcastLayout;
+      t->zcBrz = (uint8_t)ncclZcBcastBrz;
+    } else if (info->coll == ncclFuncReduce) {
+      t->zcBrz = (uint8_t)ncclZcBcastBrz;  // 2 / 3: packed reduce (set by ncclReduce)
+    } else if (info->coll == ncclFuncReduceScatter) {
+      t->zcBrz = (uint8_t)ncclZcBcastBrz;  // 2 / 3: packed reduce-scatter (set by ncclReduceScatter)
+      if (t->zcBrz) {
+        // the packed kernel runs ProtoSimple<1,1> (runRingZcRdz), one step per slice
+        t->chunkSteps = 1;
+        t->sliceSteps = 1;
+      }
+    }
     t->launchCompletionEvent = ncclCollConfigGetLaunchCompletionEvent(&info->collConfig);
     t->eActivationMask = ncclProfilerApiState.eActivationMask;
     t->groupApiEventHandle = ncclProfilerApiState.groupApiEventHandle;
